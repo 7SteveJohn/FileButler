@@ -175,6 +175,53 @@ def reset():
     return {"ok": True}
 
 
+def remove_path(path):
+    """文件被删除/移走时同步清理 doc_content_state 与 doc_content_fts。"""
+    if not path:
+        return 0
+    ensure()
+    ap = os.path.abspath(path)
+    conn = db.get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT fts_rowid FROM doc_content_state WHERE path=?", (ap,)).fetchall()
+        for r in rows:
+            if r["fts_rowid"]:
+                conn.execute("DELETE FROM doc_content_fts WHERE rowid=?", (r["fts_rowid"],))
+        cur = conn.execute("DELETE FROM doc_content_state WHERE path=?", (ap,))
+        conn.commit()
+        return cur.rowcount
+    except Exception:
+        return 0
+    finally:
+        conn.close()
+
+
+def remove_under(dir_path):
+    """目录被删除/移走时同步清理其下全部 doc_content_state 与 doc_content_fts。"""
+    if not dir_path:
+        return 0
+    ensure()
+    from backend import fileindex
+    prefix = fileindex.like_dir_prefix(dir_path)
+    conn = db.get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT fts_rowid FROM doc_content_state WHERE path LIKE ? ESCAPE '\\'",
+            (prefix,)).fetchall()
+        for r in rows:
+            if r["fts_rowid"]:
+                conn.execute("DELETE FROM doc_content_fts WHERE rowid=?", (r["fts_rowid"],))
+        cur = conn.execute(
+            "DELETE FROM doc_content_state WHERE path LIKE ? ESCAPE '\\'", (prefix,))
+        conn.commit()
+        return cur.rowcount
+    except Exception:
+        return 0
+    finally:
+        conn.close()
+
+
 def status():
     """进度快照 + 已索引统计（跑动中也能廉价刷新，plan 才需要扫候选集）。"""
     out = dict(_prog)

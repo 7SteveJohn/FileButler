@@ -10,7 +10,7 @@ def _same_win_path(a, b):
 
 
 def _sync_index_after_move(old_path, new_path):
-    """移动/撤销/重做后即时同步 file_index，避免 watcher 防抖前搜出过期路径。"""
+    """移动/撤销/重做后即时同步 file_index 与收藏/标签/知识库关联，避免脱钩。"""
     try:
         from backend import fileindex
         from backend.core import scanner
@@ -23,6 +23,7 @@ def _sync_index_after_move(old_path, new_path):
         else:
             fileindex.remove_file(old_path)
             fileindex.upsert_file(new_path)
+        db.sync_path_moved(old_path, new_path)
     except Exception:
         pass
 

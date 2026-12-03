@@ -1,8 +1,8 @@
 <script setup>
-import { h, ref, computed, watch, watchEffect, nextTick, onUnmounted, onMounted } from 'vue'
+import { h, ref, computed, watch, watchEffect, nextTick, onUnmounted, onMounted, onErrorCaptured } from 'vue'
 import {
   NConfigProvider, NMessageProvider, NLayout, NLayoutSider, NLayoutContent,
-  NMenu, NText, NButton, NIcon, NDropdown, NModal,
+  NMenu, NText, NButton, NIcon, NDropdown, NModal, NSpace, NAlert,
   zhCN, dateZhCN, enUS, dateEnUS, darkTheme,
 } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
@@ -178,10 +178,18 @@ const viewLabel = computed(() => _VIEWS.includes(view.value) ? t('nav.' + view.v
 
 const components = { dashboard: Dashboard, files: Files, organizer: Organizer, knowledge: Knowledge, settings: Settings }
 
-// 全局状态刷新事件
+// 全局状态刷新事件与视图级错误边界（防止单页异常导致整个窗口白屏）
 const refreshKey = ref(0)
-function onGlobalRefresh() { refreshKey.value++ }
-function onGotoView(e) { view.value = e.detail }
+const viewError = ref('')
+function onGlobalRefresh() { viewError.value = ''; refreshKey.value++ }
+function recoverView() { viewError.value = ''; refreshKey.value++ }
+function onGotoView(e) { viewError.value = ''; view.value = e.detail }
+watch(view, () => { viewError.value = '' })
+onErrorCaptured((err, _instance, info) => {
+  console.error('[FileButler View Boundary]', info, err)
+  viewError.value = String(err?.message || err || 'Unknown error').slice(0, 200)
+  return false
+})
 window.addEventListener('fb-refresh', onGlobalRefresh)
 window.addEventListener('fb-goto', onGotoView)
 onUnmounted(() => {
@@ -289,7 +297,13 @@ window.__fbSendToIngest = (names) => {
           <n-layout-content content-style="height:100%;overflow:auto" style="background:transparent">
             <!-- KeepAlive 切页保留状态；入场动效由 .fb-page CSS keyframes 驱动，避免 out-in 在隐藏/遮挡 WebView2 中卡死 -->
             <div ref="scrollEl" class="fb-view-scroll">
-              <KeepAlive :max="10">
+              <div v-if="viewError" class="fb-page" style="max-width:560px;margin:48px auto">
+                <n-alert type="warning" :title="t('common.viewError')" :bordered="false">
+                  <div style="margin:6px 0 12px;font-size:12.5px;opacity:.85">{{ viewError }}</div>
+                  <n-button size="small" type="primary" @click="recoverView">{{ t('common.reloadView') }}</n-button>
+                </n-alert>
+              </div>
+              <KeepAlive v-else :max="10">
                 <component :is="components[view]" :key="view + '-' + refreshKey" />
               </KeepAlive>
             </div>

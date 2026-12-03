@@ -11,6 +11,7 @@ import hashlib
 import io
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -26,6 +27,11 @@ THUMB_SIZE = 256
 MAX_CACHE_BYTES = 2 * 1024 * 1024 * 1024  # 2GB
 _gen_lock = threading.Lock()
 _path_locks = {}  # 缓存路径 -> 生成锁（同图并发请求只生成一次）
+_cleanup_lock = threading.Lock()
+_cleanup_counter = 0
+_cleanup_last_ts = 0.0
+_CLEANUP_EVERY_N = 200
+_CLEANUP_INTERVAL_S = 600.0
 
 
 def _lock_for(cache_path):
@@ -157,7 +163,13 @@ def _system_icon_png(ext):
             img.save(out, "PNG")
             return out.getvalue()
         finally:
-            # 释放系统图标句柄，避免句柄泄漏
+            # 释放系统图标与位图句柄，避免 GDI 句柄泄漏
+            for hbm_obj in (getattr(info, "hbmColor", None), getattr(info, "hbmMask", None)):
+                if hbm_obj and hbm_obj != INVALID_HANDLE:
+                    try:
+                        ctypes.windll.gdi32.DeleteObject(hbm_obj)
+                    except Exception:
+                        pass
             try:
                 ctypes.windll.user32.DestroyIcon(sfi.hIcon)
             except Exception:
@@ -166,13 +178,21 @@ def _system_icon_png(ext):
         return None
 
 
-def _maybe_cleanup():
-    """缓存超限时删最旧的文件。"""
+def _run_cleanup():
+    """缓存超限时删最旧的文件（仅由限频触发）。"""
     try:
+        tdir = thumb_dir()
+        if not os.path.isdir(tdir):
+            return
         files = []
-        for fn in os.listdir(thumb_dir()):
-            fp = os.path.join(thumb_dir(), fn)
-            files.append((os.path.getmtime(fp), os.path.getsize(fp), fp))
+        for fn in os.listdir(tdir):
+            if fn.endswith(".tmp"):
+                continue
+            fp = os.path.join(tdir, fn)
+            try:
+                files.append((os.path.getmtime(fp), os.path.getsize(fp), fp))
+            except OSError:
+                continue
         total = sum(s for _, s, _ in files)
         if total <= MAX_CACHE_BYTES:
             return
@@ -187,6 +207,19 @@ def _maybe_cleanup():
                 pass
     except OSError:
         pass
+
+
+def _maybe_cleanup():
+    """每生成 200 张或间隔 10 分钟才触发一次清理，避免每张图全目录 stat。"""
+    global _cleanup_counter, _cleanup_last_ts
+    now = time.monotonic()
+    with _cleanup_lock:
+        _cleanup_counter += 1
+        if _cleanup_counter < _CLEANUP_EVERY_N and (now - _cleanup_last_ts) < _CLEANUP_INTERVAL_S:
+            return
+        _cleanup_counter = 0
+        _cleanup_last_ts = now
+    threading.Thread(target=_run_cleanup, daemon=True, name="fb-thumb-clean").start()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -204,18 +237,32 @@ class _Handler(BaseHTTPRequestHandler):
             h = host.rsplit(":", 1)[0]    # 去掉端口
         return h in ("127.0.0.1", "localhost", "::1")
 
+    def _send_sec_headers(self, is_svg=False):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if is_svg:
+            # SVG 内可能嵌有恶意脚本，本地预览强制沙箱隔离
+            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+
     def do_GET(self):
         if not self._host_ok():
             self.send_error(403)
             return
         parsed = urlparse(self.path)
-        if parsed.path == "/thumb":
+        req_path = parsed.path
+        tok = getattr(self.server, "_fb_token", "") or ""
+        if tok:
+            prefix = f"/t/{tok}/"
+            if not req_path.startswith(prefix):
+                self.send_error(403)
+                return
+            req_path = "/" + req_path[len(prefix):]
+        if req_path == "/thumb":
             self._serve_thumb(parse_qs(parsed.query))
             return
-        if parsed.path == "/preview":
+        if req_path == "/preview":
             self._serve_preview(parse_qs(parsed.query))
             return
-        if parsed.path == "/icon":
+        if req_path == "/icon":
             self._serve_file_icon(parse_qs(parsed.query))
             return
         self.send_error(404)
@@ -223,24 +270,29 @@ class _Handler(BaseHTTPRequestHandler):
     def _serve_file_icon(self, qs):
         """系统文件类型图标（SHGetFileInfo，无 ffmpeg 依赖），用于列表缩略图列。"""
         ext = (qs.get("ext", [""])[0] or "bin").lstrip(".").lower() or "bin"
-        key = hashlib.sha1(f"icon|{ext}".encode("utf-8")).hexdigest() + ".png"
+        key = hashlib.sha256(f"icon|{ext}".encode("utf-8")).hexdigest() + ".png"
         cache = os.path.join(thumb_dir(), key)
         if not os.path.exists(cache):
-            png = _system_icon_png(ext)
-            if not png:
-                self.send_error(404)
-                return
-            try:
-                os.makedirs(thumb_dir(), exist_ok=True)
-                with open(cache, "wb") as f:
-                    f.write(png)
-            except OSError:
-                pass
+            with _lock_for(cache):
+                if not os.path.exists(cache):
+                    png = _system_icon_png(ext)
+                    if not png:
+                        self.send_error(404)
+                        return
+                    try:
+                        os.makedirs(thumb_dir(), exist_ok=True)
+                        tmp = cache + ".tmp"
+                        with open(tmp, "wb") as f:
+                            f.write(png)
+                        os.replace(tmp, cache)
+                    except OSError:
+                        pass
         try:
             with open(cache, "rb") as f:
                 data = f.read()
             self.send_response(200)
             self.send_header("Content-Type", "image/png")
+            self._send_sec_headers()
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "max-age=86400")
             self.end_headers()
@@ -284,7 +336,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             size = os.path.getsize(src)
-            if size > 100 * 1024 * 1024:
+            is_stream_media = ctype.startswith(("video/", "audio/"))
+            max_sz = 4 * 1024 * 1024 * 1024 if is_stream_media else 200 * 1024 * 1024
+            if size > max_sz:
                 self.send_error(413)
                 return
             rng = (self.headers.get("Range") or "").strip()
@@ -314,6 +368,7 @@ class _Handler(BaseHTTPRequestHandler):
             length = (end - start + 1) if size > 0 else 0
             self.send_response(206 if partial else 200)
             self.send_header("Content-Type", ctype)
+            self._send_sec_headers(is_svg=(ext == "svg"))
             self.send_header("Accept-Ranges", "bytes")
             if partial:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
@@ -350,6 +405,7 @@ class _Handler(BaseHTTPRequestHandler):
                 data = f.read()
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
+            self._send_sec_headers()
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "max-age=86400")
             self.end_headers()
@@ -370,12 +426,14 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class ThumbServer:
-    def __init__(self):
+    def __init__(self, token=None):
         self.httpd = None
         self.port = None
+        self.token = token or ""
 
     def start(self):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.httpd._fb_token = self.token
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, daemon=True,
                          name="fb-thumbserver").start()

@@ -3,10 +3,11 @@ import { ref, computed, onUnmounted, h, onMounted, onActivated, onDeactivated } 
 import {
   NCard, NButton, NSpace, NInput, NTag, NDataTable, NEmpty, NSpin, NAlert,
   NRadioGroup, NRadioButton, NPagination, NModal, NTooltip, useMessage, NProgress, NSelect,
-  NPopover, NIcon, NDropdown, NDatePicker,
+  NPopover, NIcon, NDropdown, NDatePicker, NAutoComplete, NInputNumber, NText, NTree,
 } from 'naive-ui'
 import { SearchOutline } from '@vicons/ionicons5'
 import { api, on } from '../lib/bridge'
+import { renderMd as renderMdCore, onMdClick as handleMdClick } from '../lib/markdown'
 import { CATEGORY_HUES } from '../lib/theme'
 import { useI18n } from 'vue-i18n'
 import { catLabel } from '../lib/i18n'
@@ -518,7 +519,7 @@ onUnmounted(() => offs.forEach((f) => f()))
 // ---------- 搜索 ----------
 const searchHistory = ref([])
 const dirTreeData = ref([])
-const dirExpanded = ref(false)
+const dirExpanded = ref(true)
 const dirTreePattern = ref('')   // 目录树搜索（filterable）
 const currentDir = ref(null)   // 当前目录过滤（null = 全部）
 // 默认只展开 5 个盘根（避免万级节点卡 DOM）
@@ -915,32 +916,14 @@ const previewHits = computed(() => {
 })
 
 function renderMd(src) {
-  // 轻量 Markdown 渲染（无外部依赖）：转义引号 + 仅放行 http(s)/mailto 外链
-  const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-  let html = esc(src)
-  html = html.replace(/```([\s\S]*?)```/g, (_, code) => `<pre class="md-code">${code}</pre>`)
-  html = html.replace(/^###### (.*)$/gm, '<h6>$1</h6>').replace(/^##### (.*)$/gm, '<h5>$1</h5>')
-      .replace(/^#### (.*)$/gm, '<h4>$1</h4>').replace(/^### (.*)$/gm, '<h3>$1</h3>')
-      .replace(/^## (.*)$/gm, '<h2>$1</h2>').replace(/^# (.*)$/gm, '<h1>$1</h1>')
-  html = html.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\*(.+?)\*/g, '<i>$1</i>')
-  html = html.replace(/`([^`]+)`/g, '<code>$1</code>')
-  html = html.replace(/^[-*] (.*)$/gm, '• $1')
-  html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) => {
-    if (/^(https?:\/\/|mailto:)/i.test(url)) {
-      return `<a href="${url}" data-ext-link="1">${label}</a>`
-    }
-    return `${label} (${url})`
-  })
-  return html
+  return renderMdCore(src, { copyLabel: t('files.preview.copy') })
 }
 
 function onMdClick(e) {
-  const a = e.target?.closest?.('a[data-ext-link]')
-  if (!a) return
-  e.preventDefault()
-  const href = a.getAttribute('href')
-  if (href) api('open_url', href)
+  return handleMdClick(e, {
+    onOpenUrl: (href) => api('open_url', href),
+    copiedText: '✓',
+  })
 }
 
 // ---------- 快捷键（仅在本页激活且快速唤起层未打开时响应，防止 KeepAlive 下跨页劫持按键） ----------
@@ -1067,6 +1050,7 @@ onMounted(() => {
   loadFavs()
   loadSavedSearches()
   loadOcrStatus()
+  loadDirTree()
   api('get_ui_state').then(({ state }) => {
     const m = state && state.view_mode
     if (m === 'grid' || m === 'timeline') viewMode.value = m
@@ -1200,266 +1184,278 @@ refresh()
 </script>
 
 <template>
-  <div class="fb-page">
-    <n-card>
-      <n-space vertical size="large">
-        <!-- 搜索栏（响应式两段式弹性布局，窄窗/高缩放比例下自动换行不挤扁输入框） -->
-        <div class="fb-toolbar">
-          <div class="fb-toolbar-search">
-            <n-auto-complete ref="searchInput" v-model:value="query" :options="historyOptions" size="large"
-              clearable round
-              :placeholder="t('files.ph.search')"
-              @select="pickHistory" @update:value="onQueryInput"
-              @keydown.enter="onSearchEnter">
-              <template #prefix>
-                <n-icon :component="SearchOutline" size="15" style="opacity:.45" />
-              </template>
-            </n-auto-complete>
-          </div>
-          <div class="fb-toolbar-controls">
-            <n-select v-model:value="sortBy" :options="sortOptions" size="small" style="width:112px"
-              @update:value="() => { page = 1; refresh() }" />
-            <n-select v-model:value="sortOrder" :options="orderOptions" size="small" style="width:88px"
-              @update:value="() => { page = 1; refresh() }" />
-            <n-select v-model:value="tagFilter" :options="tagOptions" multiple size="small"
-              style="width:146px" :placeholder="t('files.ph.tagFilter')" clearable
-              @update:value="() => { page = 1; refresh() }" />
-            <n-popover trigger="click" placement="bottom" :width="300" v-model:show="showTagMgr">
-              <template #trigger>
-                <n-button size="small" secondary>🏷</n-button>
-              </template>
-              <div v-if="tagList.length" style="max-height:300px;overflow:auto">
-                <div v-for="tg in tagList" :key="tg.id"
-                  style="display:flex;align-items:center;gap:8px;padding:6px 4px;border-bottom:1px dashed rgba(127,127,127,.2)">
-                  <span style="flex:1;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-                    {{ tg.name }}<n-text depth="3" style="font-size:11px">（{{ tg.c }}）</n-text>
-                  </span>
-                  <n-button size="tiny" quaternary @click="renameTag(tg)">{{ t('files.tag.rename') }}</n-button>
-                  <n-button size="tiny" quaternary type="error" @click="deleteTag(tg)">{{ t('files.tag.del') }}</n-button>
-                </div>
-              </div>
-              <n-empty v-else size="small" :description="t('files.tag.empty')" style="padding:14px 0" />
-            </n-popover>
-            <n-popover trigger="click" placement="bottom-end" :width="460">
-              <template #trigger>
-                <n-button size="small" secondary>
-                  {{ t('files.fav.title') }}{{ favList.length ? ' ' + favList.length : '' }}
-                </n-button>
-              </template>
-              <div v-if="favList.length" style="max-height:320px;overflow:auto">
-                <div v-for="f in favList" :key="f.path"
-                  style="display:flex;align-items:center;gap:8px;padding:6px 4px;border-bottom:1px dashed rgba(127,127,127,.2)">
-                  <div style="flex:1;min-width:0">
-                    <div class="mono" style="cursor:pointer;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
-                      :title="f.path" @click="openFav(f.path)">{{ f.path }}</div>
-                    <div v-if="f.note" style="font-size:11.5px;opacity:.72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
-                      :title="f.note">{{ f.note }}</div>
-                  </div>
-                  <n-button size="tiny" quaternary @click="editFavNote(f)">{{ t('files.fav.note') }}</n-button>
-                  <n-button size="tiny" quaternary @click="removeFav(f.path)">{{ t('files.fav.remove') }}</n-button>
-                </div>
-              </div>
-              <n-empty v-else size="small" :description="t('files.fav.empty')" style="padding:18px 0" />
-            </n-popover>
-            <n-button size="small" secondary :loading="exporting" @click="exportCsv">
-              {{ t('files.toolbar.exportCsv') }}
+  <div class="fb-page fb-files-page">
+    <div class="fb-files-shell">
+      <!-- 左侧独立目录树侧栏（默认展开，工具栏可一键收起） -->
+      <aside v-if="dirExpanded" class="fb-files-sidebar">
+        <div class="fb-files-sidebar-hd">
+          <span class="fb-files-sidebar-title">{{ t('files.stat.tree') }}</span>
+          <n-space :size="4" align="center">
+            <n-button v-if="currentDir" size="tiny" quaternary @click="pickDir(null)">
+              {{ t('files.stat.clearDir') }}
             </n-button>
-            <n-radio-group :value="viewMode" size="small" @update:value="setViewMode">
-              <n-radio-button value="list">{{ t('files.toolbar.list') }}</n-radio-button>
-              <n-radio-button value="grid">{{ t('files.toolbar.grid') }}</n-radio-button>
-              <n-radio-button value="timeline">{{ t('files.toolbar.timeline') }}</n-radio-button>
-            </n-radio-group>
-          </div>
+            <n-button size="tiny" quaternary @click="toggleDirTree" :title="t('files.stat.treeExpand')">×</n-button>
+          </n-space>
         </div>
-
-        <!-- 扫描进度 -->
-        <div v-if="scanning" class="fb-scanbar">
-          <div class="fb-scanbar-row">
-            <span class="fb-scanbar-dot"></span>
-            <span class="fb-scanbar-stage">{{ scanStageText }}</span>
-            <span class="fb-scanbar-detail mono">{{ scanning.detail }}</span>
-            <span class="fb-scanbar-num mono">{{ scanning.i }}/{{ scanning.n }} · {{ scanPct }}%</span>
-          </div>
-          <n-progress type="line" :percentage="scanPct" :show-indicator="false"
-            :height="5" :border-radius="3" processing />
-        </div>
-
-        <!-- 保存的智能筛选 -->
-        <div class="fb-saved" v-if="savedSearches.length || (query || '').trim()">
-          <n-tag v-for="s in savedSearches" :key="s.name" size="small" round closable
-            :bordered="false" :title="s.query" @click="applySaved(s)" @close="removeSaved(s)">
-            {{ s.name }}
-          </n-tag>
-          <n-popover trigger="click" :width="300" v-model:show="showSaveSearch">
-            <template #trigger>
-              <n-tag size="small" round :bordered="false" style="cursor:pointer">{{ t('files.toolbar.saveFilter') }}</n-tag>
-            </template>
-            <n-space vertical size="small">
-              <n-input v-model:value="saveSearchName" size="small" :placeholder="t('files.ph.saveName')"
-                @keyup.enter="saveCurrentSearch" />
-              <n-button size="tiny" type="primary" block @click="saveCurrentSearch">
-                {{ t('files.toolbar.saveSearch') }}
-              </n-button>
-            </n-space>
-          </n-popover>
-        </div>
-
-        <!-- 类别筛选 -->
-        <n-space class="fb-chips">
-          <n-tag v-for="c in CATEGORIES" :key="c" size="medium" round
-            :type="category === c ? 'primary' : 'default'" style="cursor:pointer"
-            @click="pickCategory(c)">{{ catLabel(c) }}</n-tag>
-          <n-tag size="medium" round :type="!category && !currentDir ? 'primary' : 'default'"
-            style="cursor:pointer" @click="pickCategory(null); pickDir(null)">{{ t('files.stat.all') }}</n-tag>
-          <n-text depth="3" style="align-self:center">
-            {{ t('files.stat.count', { n: total + (totalCapped ? '+' : '') }) }}{{ category ? ' · ' + category : '' }}{{ currentDir ? ' · ' + currentDir : '' }}
-            <template v-if="lastEvent">{{ t('files.stat.recent') }}{{ lastEvent.kind === 'added' ? t('files.stat.added') : t('files.stat.removed') }} {{ lastEvent.path.split(/[\\/]/).pop() }}</template>
-          </n-text>
-        </n-space>
-
-        <!-- 目录树（可折叠） -->
-        <div class="fb-dirtree-wrap">
-          <n-button size="tiny" quaternary @click="toggleDirTree">
-            {{ dirExpanded ? t('files.stat.treeExpand') : t('files.stat.tree') }}
-            <template v-if="currentDir"> · {{ currentDir }}</template>
-          </n-button>
-          <n-input v-if="dirExpanded" v-model:value="dirTreePattern" size="tiny" clearable
-            :placeholder="t('files.stat.treeFilter')" style="margin-top:6px;max-width:300px" />
-          <!-- 取消 default-expand-all：大库（万级文件）展开整棵会卡。改为只展开第 1 层 + 搜索过滤 -->
-          <n-tree v-if="dirExpanded" :data="dirTreeShown" block-line
+        <n-input v-model:value="dirTreePattern" size="tiny" clearable
+          :placeholder="t('files.stat.treeFilter')" style="margin-bottom:8px;flex-shrink:0" />
+        <div class="fb-files-sidebar-body">
+          <n-tree v-if="dirTreeShown.length" :data="dirTreeShown" block-line
             selectable
             :default-expanded-keys="defaultExpandedDirs"
             :selected-keys="currentDir ? [currentDir] : []"
-            style="max-height:260px;overflow:auto;margin-top:6px"
             @update:selected-keys="(k) => k.length && pickDir(k[0])" />
-          <n-space v-if="dirExpanded && currentDir" size="small" style="margin-top:4px">
-            <n-button size="tiny" quaternary @click="pickDir(null)">{{ t('files.stat.clearDir') }}</n-button>
+          <n-empty v-else size="small" :description="t('files.stat.tree')" style="padding:28px 0" />
+        </div>
+      </aside>
+
+      <!-- 右侧主区：顶部搜索筛选固定，下方单一滚动区彻底消除双滚动条与表头重影 -->
+      <div class="fb-files-main">
+        <div class="fb-files-top">
+          <!-- 搜索栏 -->
+          <div class="fb-toolbar">
+            <div class="fb-toolbar-search">
+              <n-auto-complete ref="searchInput" v-model:value="query" :options="historyOptions" size="large"
+                clearable round
+                :placeholder="t('files.ph.search')"
+                @select="pickHistory" @update:value="onQueryInput"
+                @keydown.enter="onSearchEnter">
+                <template #prefix>
+                  <n-icon :component="SearchOutline" size="15" style="opacity:.45" />
+                </template>
+              </n-auto-complete>
+            </div>
+            <div class="fb-toolbar-controls">
+              <n-button size="small" :type="dirExpanded ? 'primary' : 'default'"
+                :secondary="dirExpanded" :quaternary="!dirExpanded" @click="toggleDirTree">
+                {{ t('files.stat.tree') }}
+              </n-button>
+              <n-select v-model:value="sortBy" :options="sortOptions" size="small" style="width:112px"
+                @update:value="() => { page = 1; refresh() }" />
+              <n-select v-model:value="sortOrder" :options="orderOptions" size="small" style="width:88px"
+                @update:value="() => { page = 1; refresh() }" />
+              <n-select v-model:value="tagFilter" :options="tagOptions" multiple size="small"
+                style="width:146px" :placeholder="t('files.ph.tagFilter')" clearable
+                @update:value="() => { page = 1; refresh() }" />
+              <n-popover trigger="click" placement="bottom" :width="300" v-model:show="showTagMgr">
+                <template #trigger>
+                  <n-button size="small" secondary>🏷</n-button>
+                </template>
+                <div v-if="tagList.length" style="max-height:300px;overflow:auto">
+                  <div v-for="tg in tagList" :key="tg.id"
+                    style="display:flex;align-items:center;gap:8px;padding:6px 4px;border-bottom:1px dashed rgba(127,127,127,.2)">
+                    <span style="flex:1;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                      {{ tg.name }}<n-text depth="3" style="font-size:11px">（{{ tg.c }}）</n-text>
+                    </span>
+                    <n-button size="tiny" quaternary @click="renameTag(tg)">{{ t('files.tag.rename') }}</n-button>
+                    <n-button size="tiny" quaternary type="error" @click="deleteTag(tg)">{{ t('files.tag.del') }}</n-button>
+                  </div>
+                </div>
+                <n-empty v-else size="small" :description="t('files.tag.empty')" style="padding:14px 0" />
+              </n-popover>
+              <n-popover trigger="click" placement="bottom-end" :width="460">
+                <template #trigger>
+                  <n-button size="small" secondary>
+                    {{ t('files.fav.title') }}{{ favList.length ? ' ' + favList.length : '' }}
+                  </n-button>
+                </template>
+                <div v-if="favList.length" style="max-height:320px;overflow:auto">
+                  <div v-for="f in favList" :key="f.path"
+                    style="display:flex;align-items:center;gap:8px;padding:6px 4px;border-bottom:1px dashed rgba(127,127,127,.2)">
+                    <div style="flex:1;min-width:0">
+                      <div class="mono" style="cursor:pointer;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+                        :title="f.path" @click="openFav(f.path)">{{ f.path }}</div>
+                      <div v-if="f.note" style="font-size:11.5px;opacity:.72;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+                        :title="f.note">{{ f.note }}</div>
+                    </div>
+                    <n-button size="tiny" quaternary @click="editFavNote(f)">{{ t('files.fav.note') }}</n-button>
+                    <n-button size="tiny" quaternary @click="removeFav(f.path)">{{ t('files.fav.remove') }}</n-button>
+                  </div>
+                </div>
+                <n-empty v-else size="small" :description="t('files.fav.empty')" style="padding:18px 0" />
+              </n-popover>
+              <n-button size="small" secondary :loading="exporting" @click="exportCsv">
+                {{ t('files.toolbar.exportCsv') }}
+              </n-button>
+              <n-radio-group :value="viewMode" size="small" @update:value="setViewMode">
+                <n-radio-button value="list">{{ t('files.toolbar.list') }}</n-radio-button>
+                <n-radio-button value="grid">{{ t('files.toolbar.grid') }}</n-radio-button>
+                <n-radio-button value="timeline">{{ t('files.toolbar.timeline') }}</n-radio-button>
+              </n-radio-group>
+            </div>
+          </div>
+
+          <!-- 扫描进度 -->
+          <div v-if="scanning" class="fb-scanbar">
+            <div class="fb-scanbar-row">
+              <span class="fb-scanbar-dot"></span>
+              <span class="fb-scanbar-stage">{{ scanStageText }}</span>
+              <span class="fb-scanbar-detail mono">{{ scanning.detail }}</span>
+              <span class="fb-scanbar-num mono">{{ scanning.i }}/{{ scanning.n }} · {{ scanPct }}%</span>
+            </div>
+            <n-progress type="line" :percentage="scanPct" :show-indicator="false"
+              :height="5" :border-radius="3" processing />
+          </div>
+
+          <!-- 保存的智能筛选 -->
+          <div class="fb-saved" v-if="savedSearches.length || (query || '').trim()">
+            <n-tag v-for="s in savedSearches" :key="s.name" size="small" round closable
+              :bordered="false" :title="s.query" @click="applySaved(s)" @close="removeSaved(s)">
+              {{ s.name }}
+            </n-tag>
+            <n-popover trigger="click" :width="300" v-model:show="showSaveSearch">
+              <template #trigger>
+                <n-tag size="small" round :bordered="false" style="cursor:pointer">{{ t('files.toolbar.saveFilter') }}</n-tag>
+              </template>
+              <n-space vertical size="small">
+                <n-input v-model:value="saveSearchName" size="small" :placeholder="t('files.ph.saveName')"
+                  @keyup.enter="saveCurrentSearch" />
+                <n-button size="tiny" type="primary" block @click="saveCurrentSearch">
+                  {{ t('files.toolbar.saveSearch') }}
+                </n-button>
+              </n-space>
+            </n-popover>
+          </div>
+
+          <!-- 类别筛选 -->
+          <n-space class="fb-chips">
+            <n-tag v-for="c in CATEGORIES" :key="c" size="medium" round
+              :type="category === c ? 'primary' : 'default'" style="cursor:pointer"
+              @click="pickCategory(c)">{{ catLabel(c) }}</n-tag>
+            <n-tag size="medium" round :type="!category && !currentDir ? 'primary' : 'default'"
+              style="cursor:pointer" @click="pickCategory(null); pickDir(null)">{{ t('files.stat.all') }}</n-tag>
+            <n-text depth="3" style="align-self:center">
+              {{ t('files.stat.count', { n: total + (totalCapped ? '+' : '') }) }}{{ category ? ' · ' + catLabel(category) : '' }}{{ currentDir ? ' · ' + currentDir : '' }}
+              <template v-if="lastEvent">{{ t('files.stat.recent') }}{{ lastEvent.kind === 'added' ? t('files.stat.added') : t('files.stat.removed') }} {{ lastEvent.path.split(/[\\/]/).pop() }}</template>
+            </n-text>
+          </n-space>
+
+          <!-- 批量操作栏（列表/网格多选后出现） -->
+          <n-space v-if="checkedRows.length" align="center" class="fb-batchbar">
+            <n-text>{{ t('files.batch.selected') }} <b>{{ checkedRows.length }}</b> {{ t('files.batch.unit') }}</n-text>
+            <n-button size="small" type="primary" ghost :loading="transferring" @click="transferFiles('move')">{{ t('files.batch.moveTo') }}</n-button>
+            <n-button size="small" type="primary" ghost :loading="transferring" @click="transferFiles('copy')">{{ t('files.batch.copyTo') }}</n-button>
+            <n-button size="small" type="primary" ghost @click="openRename">{{ t('files.batch.rename') }}</n-button>
+            <n-button size="small" type="error" ghost @click="trashSelected">{{ t('files.batch.trash') }}</n-button>
+            <n-button size="small" @click="copyPaths">{{ t('files.batch.copyPath') }}</n-button>
+            <n-button size="small" quaternary @click="checkedRows = []">{{ t('files.batch.clear') }}</n-button>
+            <n-text depth="3" style="font-size:11.5px">{{ t('files.batch.hint') }}</n-text>
           </n-space>
         </div>
 
-        <!-- 批量操作栏（列表/网格多选后出现）。此前写作 view === 'list'，
-             但 view 并非本组件的变量（永远 undefined），批量栏从未显示过 -->
-        <n-space v-if="checkedRows.length" align="center" class="fb-batchbar">
-          <n-text>{{ t('files.batch.selected') }} <b>{{ checkedRows.length }}</b> {{ t('files.batch.unit') }}</n-text>
-          <n-button size="small" type="primary" ghost :loading="transferring" @click="transferFiles('move')">{{ t('files.batch.moveTo') }}</n-button>
-          <n-button size="small" type="primary" ghost :loading="transferring" @click="transferFiles('copy')">{{ t('files.batch.copyTo') }}</n-button>
-          <n-button size="small" type="primary" ghost @click="openRename">{{ t('files.batch.rename') }}</n-button>
-          <n-button size="small" type="error" ghost @click="trashSelected">{{ t('files.batch.trash') }}</n-button>
-          <n-button size="small" @click="copyPaths">{{ t('files.batch.copyPath') }}</n-button>
-          <n-button size="small" quaternary @click="checkedRows = []">{{ t('files.batch.clear') }}</n-button>
-          <n-text depth="3" style="font-size:11.5px">{{ t('files.batch.hint') }}</n-text>
-        </n-space>
-
-        <!-- 时间线：按修改时间区间筛选，结果按天分组 -->
-        <div v-if="viewMode === 'timeline'">
-          <n-space align="center" size="small" style="margin-bottom:10px">
-            <n-tag v-for="c in timeChips" :key="c.key" size="small" round
-              :type="timeRange === c.key ? 'primary' : 'default'" style="cursor:pointer"
-              @click="pickTimeRange(c.key)">{{ c.label }}</n-tag>
-            <n-date-picker v-if="timeRange === 'custom'" :value="customRange" type="daterange"
-              size="small" :clearable="false" style="width:262px" @update:value="onCustomRange" />
-            <n-text depth="3" style="font-size:11.5px">{{ t('files.timeline.byMtime') }}</n-text>
-          </n-space>
-          <n-spin :show="loading">
-            <div class="fb-timeline" style="min-height:180px">
-              <div v-for="g in groupedByDay" :key="g.key" class="fb-tlday">
-                <div class="fb-tlday-head">
-                  <span class="fb-tldot"></span>
-                  <b>{{ g.label }}</b>
-                  <n-text depth="3" style="font-size:12px">{{ g.items.length }} {{ t('files.batch.unit') }}</n-text>
+        <!-- 单一主滚动区：列表 / 网格 / 时间线 / 分页 / 内容检索结果 -->
+        <div class="fb-files-body">
+          <!-- 时间线：按修改时间区间筛选，结果按天分组 -->
+          <div v-if="viewMode === 'timeline'">
+            <n-space align="center" size="small" style="margin-bottom:10px">
+              <n-tag v-for="c in timeChips" :key="c.key" size="small" round
+                :type="timeRange === c.key ? 'primary' : 'default'" style="cursor:pointer"
+                @click="pickTimeRange(c.key)">{{ c.label }}</n-tag>
+              <n-date-picker v-if="timeRange === 'custom'" :value="customRange" type="daterange"
+                size="small" :clearable="false" style="width:262px" @update:value="onCustomRange" />
+              <n-text depth="3" style="font-size:11.5px">{{ t('files.timeline.byMtime') }}</n-text>
+            </n-space>
+            <n-spin :show="loading">
+              <div class="fb-timeline" style="min-height:180px">
+                <div v-for="g in groupedByDay" :key="g.key" class="fb-tlday">
+                  <div class="fb-tlday-head">
+                    <span class="fb-tldot"></span>
+                    <b>{{ g.label }}</b>
+                    <n-text depth="3" style="font-size:12px">{{ g.items.length }} {{ t('files.batch.unit') }}</n-text>
+                  </div>
+                  <div v-for="r in g.items" :key="r.path" class="fb-tlrow"
+                    :class="{ sel: isChecked(r.path) }" :title="r.path"
+                    @click="(e) => { if (e.detail === 1) isImg(r) ? openPreview(r) : previewFile(r) }"
+                    @dblclick="openItem(r)">
+                    <div class="fb-grid-check" :class="{ on: isChecked(r.path) }" :title="t('files.grid.select')"
+                      @click.stop="toggleCheck(r.path)">{{ isChecked(r.path) ? '✓' : '' }}</div>
+                    <span class="fb-tltime mono">{{ fmtClock(r.photo_time || r.mtime) }}</span>
+                    <img v-if="canThumb(r)" :src="thumbUrl(r)" class="fb-tlthumb" loading="lazy" alt=""
+                      @error="markThumbBroken(r.path)" />
+                    <span v-else class="fb-ext-badge fb-tlbadge"
+                      :style="{ '--h': String(_HUES[r.category] || 220) }">
+                      {{ (r.ext || 'file').slice(0, 3).toUpperCase() }}
+                    </span>
+                    <span class="fb-tlname">{{ r.name }}</span>
+                    <span class="mono fb-tlsize">{{ fmtSize(r.size) }}</span>
+                  </div>
                 </div>
-                <div v-for="r in g.items" :key="r.path" class="fb-tlrow"
-                  :class="{ sel: isChecked(r.path) }" :title="r.path"
-                  @click="(e) => { if (e.detail === 1) isImg(r) ? openPreview(r) : previewFile(r) }"
-                  @dblclick="openItem(r)">
-                  <div class="fb-grid-check" :class="{ on: isChecked(r.path) }" :title="t('files.grid.select')"
-                    @click.stop="toggleCheck(r.path)">{{ isChecked(r.path) ? '✓' : '' }}</div>
-                  <span class="fb-tltime mono">{{ fmtClock(r.photo_time || r.mtime) }}</span>
-                  <img v-if="canThumb(r)" :src="thumbUrl(r)" class="fb-tlthumb" loading="lazy" alt=""
-                    @error="markThumbBroken(r.path)" />
-                  <span v-else class="fb-ext-badge fb-tlbadge"
-                    :style="{ '--h': String(_HUES[r.category] || 220) }">
-                    {{ (r.ext || 'file').slice(0, 3).toUpperCase() }}
-                  </span>
-                  <span class="fb-tlname">{{ r.name }}</span>
-                  <span class="mono fb-tlsize">{{ fmtSize(r.size) }}</span>
-                </div>
+                <n-empty v-if="!items.length" :description="t('files.timeline.empty')" style="padding:40px 0" />
               </div>
-              <n-empty v-if="!items.length" :description="t('files.timeline.empty')" style="padding:40px 0" />
+            </n-spin>
+          </div>
+
+          <!-- 网格视图 -->
+          <n-spin v-else-if="viewMode === 'grid'" :show="loading">
+            <div class="thumb-grid" style="min-height:220px">
+            <div v-for="r in items" :key="r.path" class="thumb-card" :class="{ sel: isChecked(r.path) }"
+              :title="r.path"
+              @click="(e) => { if (e.detail === 1) isImg(r) ? openPreview(r) : previewFile(r) }"
+              @dblclick="openItem(r)">
+                    <div class="fb-grid-check" :class="{ on: isChecked(r.path) }" :title="t('files.grid.select')"
+                      @click.stop="toggleCheck(r.path)">{{ isChecked(r.path) ? '✓' : '' }}</div>
+              <img v-if="canThumb(r)" :src="thumbUrl(r)" loading="lazy" alt="" @error="markThumbBroken(r.path)" />
+              <div v-else class="fb-ext-badge fb-grid-badge"
+                :style="{ '--h': String(_HUES[r.category] || 220) }">
+                {{ (r.ext || 'file').slice(0, 4).toUpperCase() }}
+              </div>
+              <div class="thumb-name" style="display:flex;justify-content:space-between;gap:6px">
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ r.name }}</span>
+                <span class="mono" style="opacity:.55;flex-shrink:0">{{ fmtSize(r.size) }}</span>
+              </div>
+            </div>
+            <n-empty v-if="!items.length" :description="t('files.grid.empty')" style="grid-column:1/-1;padding:40px 0" />
             </div>
           </n-spin>
+
+          <!-- 统一列表（去掉固定 max-height 防止嵌套双滚动条与表头重影） -->
+          <n-data-table v-else :columns="batchColumns" :data="items" :loading="loading"
+            size="small" :row-key="(r) => r.path" :row-props="rowProps"
+            v-model:checked-row-keys="checkedRows" />
+
+          <n-space v-if="total > pageSize" justify="center" style="margin-top:12px">
+            <n-pagination v-model:page="page" :page-count="Math.ceil(total / pageSize)"
+              @update:page="refresh" />
+          </n-space>
+
+          <!-- 内容搜索结果（文档 + 图片语义，融合展示） -->
+          <n-card v-if="contentResults && (contentResults.results.length || contentResults.images.length)"
+            size="small" :title="t('files.content.title')" style="margin-top:12px">
+            <template #header-extra>
+              <n-tag size="small" :type="['hybrid', 'vector'].includes(contentResults.mode) ? 'success' : (contentResults.mode === 'fts' ? 'info' : 'warning')">
+                {{ contentResults.mode === 'hybrid' ? t('files.content.hybrid')
+                  : contentResults.mode === 'vector' ? t('files.content.semantic') : t('files.content.keyword') }}
+              </n-tag>
+            </template>
+            <div v-if="contentResults.images.length" class="content-imgs">
+              <div v-for="(img, i) in contentResults.images" :key="i" class="thumb-card"
+                style="width:150px" @click="openPreviewByPath(img.file_path)" :title="img.descr || img.text">
+                <img v-if="!brokenThumbs.has(img.file_path)" :src="contentThumb(img)" loading="lazy" alt=""
+                  @error="markThumbBroken(img.file_path)" />
+                <div v-else class="fb-ext-badge fb-grid-badge" style="--h:152">IMG</div>
+                <div class="thumb-name">{{ (img.file_path.split(/[\\/]/).pop()) }}</div>
+              </div>
+            </div>
+            <div style="max-height:300px;overflow:auto">
+              <div v-for="(r, i) in contentResults.results" :key="i"
+                style="padding:6px 0;border-bottom:1px dashed var(--fb-border, rgba(127,127,127,.22))">
+                <n-text class="mono" style="cursor:pointer;color:var(--fb-accent, #5a9cf8)" @click="openContentFile(r.file_path, r.text)">
+                  📄 {{ r.file_path }}
+                </n-text>
+                <div style="color:var(--fb-text-dim, rgba(127,127,127,.78));font-size:12px;margin-top:2px">{{ (r.text || '').slice(0, 160) }}…</div>
+              </div>
+            </div>
+          </n-card>
+          <n-card v-else-if="contentResults && contentLoading === false && query" size="small" style="margin-top:12px">
+            <n-empty :description="contentResults.fulltext_reason || t('files.content.empty')" />
+          </n-card>
         </div>
-
-        <!-- 网格视图：图片/普通浏览两相宜，悬停出现勾选框可批量操作 -->
-        <n-spin v-else-if="viewMode === 'grid'" :show="loading">
-          <div class="thumb-grid" style="min-height:220px">
-          <div v-for="r in items" :key="r.path" class="thumb-card" :class="{ sel: isChecked(r.path) }"
-            :title="r.path"
-            @click="(e) => { if (e.detail === 1) isImg(r) ? openPreview(r) : previewFile(r) }"
-            @dblclick="openItem(r)">
-                  <div class="fb-grid-check" :class="{ on: isChecked(r.path) }" :title="t('files.grid.select')"
-                    @click.stop="toggleCheck(r.path)">{{ isChecked(r.path) ? '✓' : '' }}</div>
-            <img v-if="canThumb(r)" :src="thumbUrl(r)" loading="lazy" alt="" @error="markThumbBroken(r.path)" />
-            <div v-else class="fb-ext-badge fb-grid-badge"
-              :style="{ '--h': String(_HUES[r.category] || 220) }">
-              {{ (r.ext || 'file').slice(0, 4).toUpperCase() }}
-            </div>
-            <div class="thumb-name" style="display:flex;justify-content:space-between;gap:6px">
-              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ r.name }}</span>
-              <span class="mono" style="opacity:.55;flex-shrink:0">{{ fmtSize(r.size) }}</span>
-            </div>
-          </div>
-          <n-empty v-if="!items.length" :description="t('files.grid.empty')" style="grid-column:1/-1;padding:40px 0" />
-          </div>
-        </n-spin>
-
-        <!-- 统一列表（第一列缩略图，图片显示缩略图、其他显示类型图标） -->
-        <n-data-table v-else :columns="batchColumns" :data="items" :loading="loading"
-          :max-height="520" size="small" :row-key="(r) => r.path" :row-props="rowProps"
-          v-model:checked-row-keys="checkedRows" />
-
-        <n-space v-if="total > pageSize" justify="center">
-          <n-pagination v-model:page="page" :page-count="Math.ceil(total / pageSize)"
-            @update:page="refresh" />
-        </n-space>
-
-        <!-- 内容搜索结果（文档 + 图片语义，融合展示） -->
-        <n-card v-if="contentResults && (contentResults.results.length || contentResults.images.length)"
-          size="small" :title="t('files.content.title')">
-          <template #header-extra>
-            <n-tag size="small" :type="['hybrid', 'vector'].includes(contentResults.mode) ? 'success' : (contentResults.mode === 'fts' ? 'info' : 'warning')">
-              {{ contentResults.mode === 'hybrid' ? t('files.content.hybrid')
-                : contentResults.mode === 'vector' ? t('files.content.semantic') : t('files.content.keyword') }}
-            </n-tag>
-          </template>
-          <!-- 图片语义命中 -->
-          <div v-if="contentResults.images.length" class="content-imgs">
-            <div v-for="(img, i) in contentResults.images" :key="i" class="thumb-card"
-              style="width:150px" @click="openPreviewByPath(img.file_path)" :title="img.descr || img.text">
-              <img v-if="!brokenThumbs.has(img.file_path)" :src="contentThumb(img)" loading="lazy" alt=""
-                @error="markThumbBroken(img.file_path)" />
-              <div v-else class="fb-ext-badge fb-grid-badge" style="--h:152">IMG</div>
-              <div class="thumb-name">{{ (img.file_path.split(/[\\/]/).pop()) }}</div>
-            </div>
-          </div>
-          <div style="max-height:300px;overflow:auto">
-            <div v-for="(r, i) in contentResults.results" :key="i"
-              style="padding:6px 0;border-bottom:1px dashed var(--fb-border, rgba(127,127,127,.22))">
-              <n-text class="mono" style="cursor:pointer;color:var(--fb-accent, #5a9cf8)" @click="openContentFile(r.file_path, r.text)">
-                📄 {{ r.file_path }}
-              </n-text>
-              <div style="color:var(--fb-text-dim, rgba(127,127,127,.78));font-size:12px;margin-top:2px">{{ (r.text || '').slice(0, 160) }}…</div>
-            </div>
-          </div>
-        </n-card>
-        <n-card v-else-if="contentResults && contentLoading === false && query" size="small">
-          <n-empty :description="contentResults.fulltext_reason || t('files.content.empty')" />
-        </n-card>
-      </n-space>
-    </n-card>
+      </div>
+    </div>
 
     <!-- 键盘速查 -->
-    <n-modal v-model:show="showKeys" preset="card" :title="t('files.keys.title')" style="width:440px">
+    <n-modal v-model:show="showKeys" preset="card" :title="t('files.keys.title')" style="width:440px"
+      :mask-closable="true" :close-on-esc="true">
         <div class="fb-keys">
         <div class="fb-key-row"><span class="mono">Ctrl+K</span><span>{{ t('files.keys.global') }}</span></div>
         <div class="fb-key-row"><span class="mono">Ctrl+F</span><span>{{ t('files.keys.focus') }}</span></div>
@@ -1478,6 +1474,7 @@ refresh()
 
     <!-- 工具结果弹窗（OCR 取字 / 哈希校验） -->
     <n-modal :show="!!toolModal" preset="card" :title="toolModal?.title" style="width:560px"
+      :mask-closable="true" :close-on-esc="true"
       @update:show="(v) => { if (!v) toolModal = null }">
       <n-spin :show="!!toolModal?.loading">
         <pre class="mono" style="white-space:pre-wrap;word-break:break-all;min-height:80px;max-height:50vh;overflow:auto;margin:0">{{ toolModal?.text || t('common.processing') }}</pre>
@@ -1520,7 +1517,7 @@ refresh()
 
     <!-- 批量重命名 -->
     <n-modal v-model:show="renameModal" preset="card" :title="t('files.rename.title')"
-      style="width:720px" content-style="max-height:70vh;overflow:auto">
+      style="width:720px" :mask-closable="true" :close-on-esc="true">
       <n-space vertical>
         <n-radio-group :value="renameMode" @update:value="(v) => { renameMode = v; genRenameRows() }">
           <n-radio-button value="seq">{{ t('files.rename.seq') }}</n-radio-button>
@@ -1590,7 +1587,7 @@ refresh()
     <!-- 文件预览（文本/Markdown/PDF） -->
     <n-modal :show="!!filePreview" @update:show="(v) => { if (!v) { filePreview = null; summaryText = null } }"
       preset="card" style="width:860px" :title="filePreview?.name || t('files.preview.title')"
-      content-style="max-height:78vh;overflow:auto">
+      :mask-closable="true" :close-on-esc="true">
       <n-spin :show="previewLoading">
         <n-alert v-if="summaryText" :type="summaryText.ok ? 'success' : 'error'"
           style="margin-bottom:12px">
@@ -1609,7 +1606,7 @@ refresh()
         <pre v-else-if="filePreview?.type === 'text'" class="mono"
           style="white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.6"><template v-if="previewHits"><span v-for="(s, i) in previewHits" :key="i" :class="{ 'fb-hit': s.hit }">{{ s.t }}</span></template><template v-else>{{ filePreview.content }}</template></pre>
         <iframe v-else-if="filePreview?.type === 'pdf'" :src="filePreview.url"
-          style="width:100%;height:70vh;border:0;border-radius:6px"></iframe>
+          style="width:100%;height:min(64vh, calc(84vh - 150px));border:0;border-radius:6px"></iframe>
         <video v-else-if="filePreview?.type === 'video'" :src="filePreview.url"
           controls autoplay style="width:100%;max-height:68vh;border-radius:8px;background:#000"></video>
         <audio v-else-if="filePreview?.type === 'audio'" :src="filePreview.url"
@@ -1626,7 +1623,7 @@ refresh()
             @click="summarizeFile">{{ t('files.preview.aiSummarize') }}</n-button>
           <n-button size="small" @click="api('open_path', filePreview?.path)">{{ t('files.preview.openSystem') }}</n-button>
           <n-button size="small" @click="api('open_location', filePreview?.path)">{{ t('files.preview.openLocation') }}</n-button>
-          <n-button size="small" @click="filePreview = null">{{ t('files.preview.close') }}</n-button>
+          <n-button size="small" @click="filePreview = null; summaryText = null">{{ t('files.preview.close') }}</n-button>
         </n-space>
       </template>
     </n-modal>

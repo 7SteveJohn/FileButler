@@ -9,6 +9,7 @@ import time
 import requests
 
 from backend import db
+from backend import dpapi
 from backend.ollama_client import OllamaClient, http_error_detail, post_retry
 
 # 常见 OpenAI 兼容服务商（填到 /v1 或等价路径为止）
@@ -73,8 +74,37 @@ def api_base():
     return (db.get_setting("api_base", "") or "").strip().rstrip("/")
 
 
+_API_KEY_UNREADABLE = False
+
+
+def save_api_key(raw_key):
+    """安全保存 API Key：Windows 下使用 DPAPI 加密并加 dpapi: 前缀落盘。"""
+    global _API_KEY_UNREADABLE
+    k = (raw_key or "").strip()
+    _API_KEY_UNREADABLE = False
+    if not k:
+        db.set_setting("api_key", "")
+        return ""
+    stored = dpapi.protect(k)
+    db.set_setting("api_key", stored)
+    return stored
+
+
+def api_key_unreadable():
+    """最近一次读取密钥时是否因跨机/换账户 DPAPI 不可解而失效。"""
+    api_key()
+    return _API_KEY_UNREADABLE
+
+
 def api_key():
-    return (db.get_setting("api_key", "") or "").strip()
+    global _API_KEY_UNREADABLE
+    raw = (db.get_setting("api_key", "") or "").strip()
+    if not raw:
+        _API_KEY_UNREADABLE = False
+        return ""
+    plain, ok = dpapi.unprotect(raw)
+    _API_KEY_UNREADABLE = not ok
+    return plain if ok else ""
 
 
 def api_key_masked():
@@ -152,10 +182,12 @@ class OpenAICompatClient:
 
     # ---- 对话 ----
 
-    def chat(self, messages, stream_cb=None, options=None, think=False, format=None):
+    def chat(self, messages, stream_cb=None, options=None, think=False, format=None,
+             cancel_event=None):
         """format: JSON Schema dict 时发送 response_format（json_schema 模式）做
         结构化输出；服务端 400 不支持时自动去掉该字段重试一次（仅非流式——流式
-        只用于对话 UI、结构化输出走分类器的非流式路径，故流式原样透传不降级）。"""
+        只用于对话 UI、结构化输出走分类器的非流式路径，故流式原样透传不降级）。
+        cancel_event: threading.Event，流式期间置位即中断生成。"""
         payload = {"model": self._chat_model, "messages": messages,
                    "stream": bool(stream_cb)}
         if format is not None:
@@ -170,6 +202,8 @@ class OpenAICompatClient:
                 payload["temperature"] = options["temperature"]
             if "num_predict" in options:
                 payload["max_tokens"] = options["num_predict"]
+        if cancel_event is not None and cancel_event.is_set():
+            return ""
         url = _norm_endpoint(self.base, "/chat/completions")
         s = _session_for(self.base)
         if stream_cb:
@@ -202,23 +236,39 @@ class OpenAICompatClient:
             data = r.json()
             return data["choices"][0]["message"].get("content") or ""
         full = []
-        for line in r.iter_lines():
-            if not line:
-                continue
-            text = line.decode("utf-8", errors="ignore")
-            if not text.startswith("data:"):
-                continue
-            body = text[5:].strip()
-            if body == "[DONE]":
-                break
+        if cancel_event is not None and hasattr(cancel_event, "attach"):
+            cancel_event.attach(r)
+        try:
+            for line in r.iter_lines():
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if not line:
+                    continue
+                text = line.decode("utf-8", errors="ignore")
+                if not text.startswith("data:"):
+                    continue
+                body = text[5:].strip()
+                if body == "[DONE]":
+                    break
+                try:
+                    delta = json.loads(body)["choices"][0].get("delta", {})
+                    tok = delta.get("content") or ""
+                except Exception:
+                    tok = ""
+                if tok:
+                    full.append(tok)
+                    stream_cb(tok)
+        except Exception:
+            if cancel_event is not None and cancel_event.is_set():
+                return "".join(full)
+            raise
+        finally:
+            if cancel_event is not None and hasattr(cancel_event, "detach"):
+                cancel_event.detach(r)
             try:
-                delta = json.loads(body)["choices"][0].get("delta", {})
-                tok = delta.get("content") or ""
+                r.close()
             except Exception:
-                tok = ""
-            if tok:
-                full.append(tok)
-                stream_cb(tok)
+                pass
         return "".join(full)
 
     # ---- 向量化 ----
@@ -341,7 +391,7 @@ def get_embed_client():
     return OpenAICompatClient()
 
 
-def chat_status():
+def chat_status(fresh=False):
     """{"ok": bool, "code": str, "args": dict, "reason": str} —— 对话模型可用性。
 
     reason 是中文兜底文案（日志、错误对象里直接用）；界面按 code 取本地化文案，
@@ -358,7 +408,8 @@ def chat_status():
             return {"ok": False, "code": "api_no_key", "reason": "API Key 未填写"}
         return {"ok": True, "code": "api_local" if is_local_base(api_base()) else "api_cloud",
                 "reason": "本机服务" if is_local_base(api_base()) else "云端 API"}
-    st = OllamaClient().status()
+    oc = OllamaClient()
+    st = oc.status(fresh=True) if fresh else oc.status()
     if not st["running"]:
         return {"ok": False, "code": "ollama_down", "reason": "Ollama 未运行"}
     if not st["chat_ready"]:
@@ -394,8 +445,8 @@ def embed_status():
             "reason": ("本机 · " if local else "云端 · ") + c.embed_model()}
 
 
-def chat_available():
-    return chat_status()["ok"]
+def chat_available(fresh=False):
+    return chat_status(fresh=fresh)["ok"]
 
 
 def embed_available():
@@ -404,9 +455,11 @@ def embed_available():
 
 def provider_summary():
     cs, es = chat_status(), embed_status()
+    key = api_key()
     return {"mode": mode(), "embed_source": embed_source(),
-            "api_base": api_base(), "has_key": bool(api_key()),
+            "api_base": api_base(), "has_key": bool(key),
             "api_key_masked": api_key_masked(),
+            "api_key_unreadable": _API_KEY_UNREADABLE,
             "api_chat_model": api_chat_model(), "api_embed_model": api_embed_model(),
             "chat": cs, "embed": es,
             "ollama_running": OllamaClient().status()["running"]}

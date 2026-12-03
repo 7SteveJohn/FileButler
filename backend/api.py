@@ -4,6 +4,7 @@
 """
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -89,10 +90,19 @@ class ThumbServerHolder:
     def __init__(self):
         self.server = None
         self.port = None
+        self.token = ""
 
     def start(self):
-        self.server = thumbserver.ThumbServer()
+        self.token = secrets.token_urlsafe(24)
+        self.server = thumbserver.ThumbServer(token=self.token)
         self.port = self.server.start()
+
+    def base_url(self):
+        if not self.port:
+            return None
+        if self.token:
+            return f"http://127.0.0.1:{self.port}/t/{self.token}"
+        return f"http://127.0.0.1:{self.port}"
 
 
 # ---------- Ollama 生命周期绑定 ----------
@@ -188,6 +198,8 @@ class Api:
         self._hotkey_handler = None  # main.py 注入：Win32 全局热键控制器 apply(enabled, combo)
         self._updating = False       # 自动更新下载中（防重入）
         self._kb_cancel = {}         # folder_id -> Event（知识库索引可取消）
+        self._kb_index_lock = threading.Lock()
+        self._ask_cancel = None      # 当前流式问答取消事件
 
     def set_window(self, window):
         self._window = window
@@ -544,6 +556,7 @@ class Api:
             indexer.remove_kb_file(path)
             db.remove_img(path)
             db.img_vec_index.invalidate()
+            db.sync_path_removed(path)
         except Exception:
             pass
 
@@ -779,7 +792,7 @@ class Api:
 
     def thumb_base(self):
         """缩略图服务地址（Files 页每次挂载要拿，不能走重量级 get_status）。"""
-        return {"base": f"http://127.0.0.1:{self.thumb.port}" if self.thumb.port else None}
+        return {"base": self.thumb.base_url()}
 
     # ---------- LLM 接入方式（本地 Ollama / 云端 API） ----------
 
@@ -813,9 +826,14 @@ class Api:
         db.set_setting("embed_source", embed_source)
         db.set_setting("api_base", base)
         if api_key.strip():
-            db.set_setting("api_key", api_key.strip())  # 不填则保留原密钥
+            llm_mod.save_api_key(api_key.strip())  # DPAPI 加密落盘；不填则保留原密钥
         db.set_setting("api_chat_model", chat_model.strip())
         db.set_setting("api_embed_model", embed_model.strip())
+        try:
+            from backend.knowledge import user_memory
+            user_memory.on_model_changed()
+        except Exception:
+            pass
         return {"ok": True, "summary": llm_mod.provider_summary()}
 
     def list_api_models(self, base="", key=""):
@@ -873,7 +891,7 @@ class Api:
             "stop_ollama_on_exit": db.get_setting("stop_ollama_on_exit", "1") == "1",
             "img_semantic": db.get_setting("img_semantic", "0") == "1",
             "library": self._lib_stats_or_none(),
-            "thumb_base": f"http://127.0.0.1:{self.thumb.port}" if self.thumb.port else None,
+            "thumb_base": self.thumb.base_url(),
             "watching": len(fileindex.enabled_root_paths()),
             "llm": llm_mod.provider_summary(),
         }
@@ -912,21 +930,60 @@ class Api:
         except Exception as e:
             return {"ok": False, "error": f"读取文件失败：{str(e)[:120]}"}
 
-        # 扫描版 PDF（无文本层）→ 直接调底层 describe_image 拿描述字符串
-        # imgsearch.describe_files 返回 dict（计数），不返回 descr 文本
+        # 扫描版 PDF（无文本层）→ 先尝试 winocr 提字走文本摘要，或渲染首两页 PNG 走视觉模型
+        # （绝不能把 .pdf 字节直接当图片发给 describe_image）
         if not text.strip():
-            if ext in ("pdf", "png", "jpg", "jpeg", "bmp", "webp", "heic", "heif", "tif", "tiff") and _imgsearch.vl_ready():
+            if ext == "pdf":
                 try:
-                    chat = llm_mod.get_chat_client()
-                    descr, ocr = chat.describe_image(path, _imgsearch.vl_model())
-                    if (descr or "").strip():
-                        return {"ok": True,
-                                "summary": (f"【图片描述】{descr}\n【图中文字】{ocr}" if ocr else descr).strip(),
-                                "source": "image_ocr",
-                                "note": "扫描版文件，由图片语义 OCR 描述生成"}
-                except Exception as e:
-                    return {"ok": False, "error": f"图片语义 OCR 失败：{e}；可安装 VL 模型或换文本版 PDF"}
-            return {"ok": False, "error": "未能从文件中提取到文本（可能为扫描版 PDF，可用图片语义 OCR）"}
+                    from backend.knowledge import winocr as _winocr
+                    if _winocr.available():
+                        ocr_t = (_winocr.ocr_pdf(path, max_pages=3, dpi=180) or "").strip()
+                        if ocr_t:
+                            text = ocr_t
+                except Exception:
+                    pass
+            if not text.strip():
+                if ext == "pdf" and _imgsearch.vl_ready():
+                    tmp_png = None
+                    try:
+                        import fitz
+                        doc = fitz.open(path)
+                        try:
+                            if len(doc) > 0:
+                                pix = doc[0].get_pixmap(dpi=180)
+                                fd, tmp_png = tempfile.mkstemp(suffix=".png")
+                                os.close(fd)
+                                pix.save(tmp_png)
+                        finally:
+                            doc.close()
+                        if tmp_png:
+                            chat = llm_mod.get_chat_client()
+                            descr, ocr = chat.describe_image(tmp_png, _imgsearch.vl_model())
+                            if (descr or "").strip():
+                                return {"ok": True,
+                                        "summary": (f"【图片描述】{descr}\n【图中文字】{ocr}" if ocr else descr).strip(),
+                                        "source": "image_ocr",
+                                        "note": "扫描版 PDF 首页，由图片语义 OCR 描述生成"}
+                    except Exception as e:
+                        return {"ok": False, "error": f"扫描版 PDF OCR 失败：{e}"}
+                    finally:
+                        if tmp_png and os.path.exists(tmp_png):
+                            try:
+                                os.remove(tmp_png)
+                            except OSError:
+                                pass
+                elif ext in ("png", "jpg", "jpeg", "bmp", "webp", "heic", "heif", "tif", "tiff") and _imgsearch.vl_ready():
+                    try:
+                        chat = llm_mod.get_chat_client()
+                        descr, ocr = chat.describe_image(path, _imgsearch.vl_model())
+                        if (descr or "").strip():
+                            return {"ok": True,
+                                    "summary": (f"【图片描述】{descr}\n【图中文字】{ocr}" if ocr else descr).strip(),
+                                    "source": "image_ocr",
+                                    "note": "扫描版文件，由图片语义 OCR 描述生成"}
+                    except Exception as e:
+                        return {"ok": False, "error": f"图片语义 OCR 失败：{e}；可安装 VL 模型或换文本版 PDF"}
+                return {"ok": False, "error": "未能从文件中提取到文本（可能为扫描版 PDF，可用图片语义 OCR）"}
 
         text = text[:max_chars]
         if not llm_mod.chat_available():
@@ -948,7 +1005,11 @@ class Api:
 
     def open_url(self, url):
         import webbrowser
-        webbrowser.open(url)
+        u = (url or "").strip()
+        if not u.lower().startswith(("http://", "https://", "mailto:")):
+            return {"ok": False, "error": "仅允许打开 http/https/mailto 链接"}
+        webbrowser.open(u)
+        return {"ok": True}
 
     # ---------- UI 状态持久化（跟随数据目录，跨重启稳定） ----------
     # pywebview 每次启动用随机端口伺服前端，localStorage 的 origin 每次都变，
@@ -1310,6 +1371,7 @@ class Api:
                 try:
                     fileindex.remove_file(src)
                     fileindex.upsert_file(dst)
+                    db.sync_path_moved(src, dst)
                 except Exception:
                     pass  # 索引更新失败不影响文件操作，下轮扫描自愈
                 results.append({"src": src, "dst": dst, "ok": True})
@@ -1406,6 +1468,7 @@ class Api:
                         else:
                             fileindex.remove_file(src)
                             fileindex.upsert_file(dst)
+                        db.sync_path_moved(src, dst)
                     except Exception:
                         pass  # 索引更新失败不影响文件操作，watcher/下轮扫描自愈
                 results.append({"src": src, "dst": dst, "ok": True})
@@ -1424,6 +1487,7 @@ class Api:
                 db.log_operation(batch_id, "trash", p, "回收站")
                 try:
                     fileindex.remove_file(p)
+                    db.sync_path_removed(p)
                 except Exception:
                     pass
                 results.append({"path": p, "ok": True})
@@ -1869,11 +1933,15 @@ class Api:
         return {"ok": True}
 
     def kb_index(self, folder_id):
-        """索引（后台线程，进度走事件 kb_index_*）。可取消，进度带 ETA。"""
+        """索引（后台线程，进度走事件 kb_index_*）。可取消，防同目录重复启动。"""
+        cancel = threading.Event()
+        with self._kb_index_lock:
+            if folder_id in self._kb_cancel:
+                return {"started": False, "already": True}
+            self._kb_cancel[folder_id] = cancel
+
         def worker():
             t0 = time.time()
-            cancel = threading.Event()
-            self._kb_cancel[folder_id] = cancel
             try:
                 self._emit("kb_index_start", {"folder_id": folder_id})
 
@@ -1893,14 +1961,16 @@ class Api:
             except Exception as e:
                 self._emit("kb_index_error", str(e))
             finally:
-                self._kb_cancel.pop(folder_id, None)
+                with self._kb_index_lock:
+                    self._kb_cancel.pop(folder_id, None)
 
         threading.Thread(target=worker, daemon=True).start()
         return {"started": True}
 
     def kb_index_cancel(self, folder_id):
         """停止索引：置位后处理完当前文件即退出，已入库的保留。"""
-        ev = self._kb_cancel.get(folder_id)
+        with self._kb_index_lock:
+            ev = self._kb_cancel.get(folder_id)
         if ev is None:
             return {"ok": False, "error": "该文件夹没有正在进行的索引"}
         ev.set()
@@ -1910,18 +1980,275 @@ class Api:
         return rag.search(query, k, scope=scope)
 
     def ask(self, query, history=None, scope=None):
-        """RAG 问答（同步执行；生成过程经 fb_event 流式推送）。scope 限定范围。"""
+        """RAG 问答（同步执行；生成过程经 fb_event 流式推送）。scope 限定范围，支持 ask_cancel 中止。"""
         def cb(tok):
             self._emit("ask_delta", {"token": tok})
 
+        from backend.ollama_client import CancelToken
+        ev = CancelToken()
+        self._ask_cancel = ev
         try:
-            result = rag.ask(query, stream_cb=cb, history=history, scope=scope)
+            result = rag.ask(query, stream_cb=cb, history=history, scope=scope, cancel_event=ev)
             self._emit("ask_done", result)
             return result
         except OllamaNotRunning as e:
             return {"error": str(e)}
         except Exception as e:
             return {"error": f"问答失败：{e}"}
+        finally:
+            if self._ask_cancel is ev:
+                self._ask_cancel = None
+
+    def ask_cancel(self):
+        """中止正在进行的流式生成（ask / kb_action / kb_ask_attachment）。"""
+        ev = self._ask_cancel
+        if ev is not None:
+            ev.set()
+            return {"ok": True}
+        return {"ok": False}
+
+    # ---------- 知识库 2.0：工作台 / 专题 / 识海星图 / 影子队列 / Markdown 笔记 ----------
+
+    def kb_tree(self, folder_id=None, collection_id=None, tag_ids=None):
+        from backend.knowledge import kb_mind
+        return kb_mind.kb_tree(folder_id=folder_id, collection_id=collection_id, tag_ids=tag_ids)
+
+    def kb_file_chunks(self, path):
+        from backend.knowledge import kb_mind
+        return kb_mind.file_chunks(path)
+
+    def kb_file_outline(self, path):
+        from backend.knowledge import parsers
+        return {"ok": True, "outline": parsers.extract_outline(path) if path and os.path.isfile(path) else []}
+
+    def kb_index_file(self, path):
+        return indexer.index_single_file(path)
+
+    def kb_retry_failed(self, folder_id=None):
+        return indexer.retry_failed(folder_id=folder_id)
+
+    def kb_embed_drift(self):
+        return indexer.embed_drift_info()
+
+    def kb_collections(self):
+        from backend.knowledge import kb_mind
+        return {"collections": kb_mind.list_collections()}
+
+    def kb_create_collection(self, name, description="", color="#0a7d54", paths=None):
+        from backend.knowledge import kb_mind
+        return kb_mind.create_collection(name, description=description, color=color, paths=paths)
+
+    def kb_delete_collection(self, collection_id):
+        from backend.knowledge import kb_mind
+        return kb_mind.delete_collection(collection_id)
+
+    def kb_set_collection_files(self, collection_id, paths, mode="replace"):
+        from backend.knowledge import kb_mind
+        return kb_mind.set_collection_files(collection_id, paths, mode=mode)
+
+    def kb_facts(self, topic=None, tier=None, state=None, query=None, limit=500):
+        from backend.knowledge import kb_mind
+        return {"facts": kb_mind.list_facts(topic=topic, tier=tier, state=state, query=query, limit=limit)}
+
+    def kb_fact_add(self, text, topic="通用", tier="note", quote="", src_path="",
+                    locator="", pinned=False, supersede_fid=""):
+        from backend.knowledge import kb_mind
+        return kb_mind.add_fact(
+            text, topic=topic, tier=tier, quote=quote, src_path=src_path,
+            locator=locator, pinned=bool(pinned), supersede_fid=supersede_fid,
+        )
+
+    def kb_fact_edit(self, fid, new_text, topic=None):
+        from backend.knowledge import kb_mind
+        return kb_mind.edit_fact(fid, new_text, topic=topic)
+
+    def kb_fact_pin(self, fid, pinned=True):
+        from backend.knowledge import kb_mind
+        return kb_mind.pin_fact(fid, pinned=bool(pinned))
+
+    def kb_fact_tier(self, fid, tier):
+        from backend.knowledge import kb_mind
+        return kb_mind.set_fact_tier(fid, tier)
+
+    def kb_fact_invalidate(self, fid):
+        from backend.knowledge import kb_mind
+        return kb_mind.invalidate_fact(fid)
+
+    def kb_fact_restore(self, fid):
+        from backend.knowledge import kb_mind
+        return kb_mind.restore_fact(fid)
+
+    def kb_fact_delete(self, fid):
+        from backend.knowledge import kb_mind
+        return kb_mind.delete_fact_permanently(fid)
+
+    def kb_facts_purge_archived(self):
+        from backend.knowledge import kb_mind
+        return kb_mind.purge_archived_facts()
+
+    def kb_shadow_list(self, status="pending"):
+        from backend.knowledge import kb_mind
+        return {"items": kb_mind.list_shadow(status=status)}
+
+    def kb_shadow_approve(self, shadow_id="all"):
+        from backend.knowledge import kb_mind
+        return kb_mind.approve_shadow(shadow_id)
+
+    def kb_shadow_dismiss(self, shadow_id="all"):
+        from backend.knowledge import kb_mind
+        return kb_mind.dismiss_shadow(shadow_id)
+
+    def kb_extract_shadow(self, question, answer, sources=None, auto_commit=False):
+        from backend.knowledge import kb_mind
+        return kb_mind.extract_shadow_from_qa(
+            question, answer, sources=sources, auto_commit=bool(auto_commit)
+        )
+
+    def kb_extract_from_scope(self, scope=None, limit_docs=10, auto_commit=False):
+        from backend.knowledge import kb_mind
+        return kb_mind.extract_shadow_from_scope(
+            scope=scope, limit_docs=limit_docs, auto_commit=bool(auto_commit)
+        )
+
+    def kb_graph(self, scope=None, limit_docs=60):
+        from backend.knowledge import kb_mind
+        return kb_mind.build_graph(scope=scope, limit_docs=limit_docs)
+
+    def kb_link_add(self, src_id, dst_id, label=""):
+        from backend.knowledge import kb_mind
+        return kb_mind.add_manual_link(src_id, dst_id, label=label)
+
+    def kb_link_remove(self, src_id, dst_id):
+        from backend.knowledge import kb_mind
+        return kb_mind.remove_manual_link(src_id, dst_id)
+
+    def kb_overview(self, scope=None):
+        from backend.knowledge import kb_mind
+        return {
+            "ok": True,
+            "card": kb_mind.context_card(scope=scope),
+            "doctor": kb_mind.doctor(),
+            "shadow": kb_mind.list_shadow(status="pending"),
+        }
+
+    def kb_related_docs(self, path, limit=8):
+        from backend.knowledge import kb_mind
+        return kb_mind.related_docs(path, limit=limit)
+
+    def kb_save_note(self, folder_id, rel_name, content):
+        from backend.knowledge import kb_mind
+        return kb_mind.save_markdown_note(folder_id, rel_name, content)
+
+    def kb_update_note(self, path, content):
+        from backend.knowledge import kb_mind
+        return kb_mind.update_markdown_file(path, content)
+
+    def kb_export_facts_md(self, folder_id=None):
+        from backend.knowledge import kb_mind
+        return kb_mind.export_facts_markdown(folder_id=folder_id)
+
+    # ---------- 个人长期记忆（Shihai Memory 双轨） ----------
+
+    def mem_list(self, state="active", query="", topic_prefix=""):
+        from backend.knowledge import user_memory
+        return {
+            "ok": True,
+            "enabled": user_memory.is_enabled(),
+            "facts": user_memory.list_facts(
+                state=state, query=query, topic_prefix=topic_prefix
+            ),
+        }
+
+    def mem_add(self, text, kind="hard", topic=None, pinned=False):
+        from backend.knowledge import user_memory
+        return user_memory.add_fact(text, kind=kind, topic=topic, pinned=bool(pinned))
+
+    def mem_edit(self, fid, new_text):
+        from backend.knowledge import user_memory
+        return user_memory.edit_fact(fid, new_text)
+
+    def mem_pin(self, fid, pinned=True):
+        from backend.knowledge import user_memory
+        return user_memory.pin_fact(fid, on=bool(pinned))
+
+    def mem_forget(self, fid):
+        from backend.knowledge import user_memory
+        return user_memory.forget_fact(fid)
+
+    def mem_restore(self, fid):
+        from backend.knowledge import user_memory
+        return user_memory.restore_fact(fid)
+
+    def mem_forget_all(self):
+        from backend.knowledge import user_memory
+        return user_memory.forget_all()
+
+    def mem_shadow_list(self):
+        from backend.knowledge import user_memory
+        return {"ok": True, "items": user_memory.shadow_list()}
+
+    def mem_shadow_approve(self, ids=None):
+        from backend.knowledge import user_memory
+        return user_memory.shadow_approve(ids=ids)
+
+    def mem_doctor(self):
+        from backend.knowledge import user_memory
+        return {"ok": True, "doctor": user_memory.doctor()}
+
+    def mem_set_enabled(self, enabled):
+        from backend.knowledge import user_memory
+        return user_memory.set_enabled(bool(enabled))
+
+    def mem_get_enabled(self):
+        from backend.knowledge import user_memory
+        return {"ok": True, "enabled": user_memory.is_enabled()}
+
+    def mem_graph(self, state="active"):
+        from backend.knowledge import user_memory
+        return user_memory.build_graph(state=state)
+
+    def kb_action(self, action, scope=None):
+        """多文档结构化研读动作：overview | compare | extract。"""
+        from backend.ollama_client import CancelToken
+        def cb(tok):
+            self._emit("ask_delta", {"token": tok})
+
+        ev = CancelToken()
+        self._ask_cancel = ev
+        try:
+            result = rag.run_action(action, scope=scope, stream_cb=cb, cancel_event=ev)
+            self._emit("ask_done", result)
+            return result
+        except OllamaNotRunning as e:
+            return {"error": str(e)}
+        except Exception as e:
+            return {"error": f"研读动作失败：{e}"}
+        finally:
+            if self._ask_cancel is ev:
+                self._ask_cancel = None
+
+    def kb_ask_attachment(self, prompt, file_path=None, image_b64=None):
+        """粘贴截图 / 临时文件直传流式问答。"""
+        from backend.ollama_client import CancelToken
+        def cb(tok):
+            self._emit("ask_delta", {"token": tok})
+
+        ev = CancelToken()
+        self._ask_cancel = ev
+        try:
+            result = rag.ask_attachment(
+                prompt, file_path=file_path, image_b64=image_b64,
+                stream_cb=cb, cancel_event=ev,
+            )
+            self._emit("ask_done", result)
+            return result
+        except OllamaNotRunning as e:
+            return {"error": str(e)}
+        except Exception as e:
+            return {"error": f"附件分析失败：{e}"}
+        finally:
+            if self._ask_cancel is ev:
+                self._ask_cancel = None
 
     # ---------- Ollama 管理 ----------
 
@@ -1944,6 +2271,11 @@ class Api:
         # 触发旧扫描件下轮索引自动重解析
         if ocr_model is not None:
             db.set_setting("ocr_model", str(ocr_model).strip())
+        try:
+            from backend.knowledge import user_memory
+            user_memory.on_model_changed()
+        except Exception:
+            pass
         return {"ok": True}
 
     # ---------- Rerank（检索结果精排，可选增强） ----------
@@ -2541,23 +2873,24 @@ class Api:
         URL 里的路径必须 quote：文件名含 & # ? 空格时原样拼接会被
         服务端截断成残缺 query，预览白屏。"""
         from backend.core.scanner import TEXT_EXTS
+        from backend.knowledge import parsers as _parsers
         ext = os.path.splitext(path)[1].lstrip(".").lower()
-        base = f"{self.thumb.port}" if self.thumb.port else "0"
+        base_url = self.thumb.base_url() or "http://127.0.0.1:0"
         p = _urlquote(path, safe="")
         if ext == "pdf":
             return {"type": "pdf",
-                    "url": f"http://127.0.0.1:{base}/preview?p={p}"}
+                    "url": f"{base_url}/preview?p={p}"}
         if ext in fileindex.IMAGE_EXTS:
             return {"type": "image",
-                    "url": f"http://127.0.0.1:{base}/preview?p={p}"}
+                    "url": f"{base_url}/preview?p={p}"}
         if ext in ("mp4", "m4v", "webm", "mov"):
             # 浏览器可直接解码的容器才给内置播放（mkv/avi 不支持，走系统打开）
             return {"type": "video",
-                    "url": f"http://127.0.0.1:{base}/preview?p={p}",
+                    "url": f"{base_url}/preview?p={p}",
                     "name": os.path.basename(path)}
         if ext in ("mp3", "wav", "flac", "ogg", "m4a", "aac"):
             return {"type": "audio",
-                    "url": f"http://127.0.0.1:{base}/preview?p={p}",
+                    "url": f"{base_url}/preview?p={p}",
                     "name": os.path.basename(path)}
         if ext in ("docx", "xlsx", "pptx", "zip", "tar", "gz", "tgz", "bz2", "xz"):
             try:
@@ -2571,8 +2904,7 @@ class Api:
                 return {"error": str(e), "name": os.path.basename(path)}
         if ext in TEXT_EXTS:
             try:
-                with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                    content = f.read(500_000)
+                content = _parsers._read_decoded(path, limit=500_000)
                 kind = "markdown" if ext in ("md", "markdown") else "text"
                 return {"type": kind, "content": content,
                         "name": os.path.basename(path)}

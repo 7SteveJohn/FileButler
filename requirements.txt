@@ -10,7 +10,6 @@ pillow-heif>=1.0
 watchdog>=4.0
 pystray>=0.19
 pyinstaller>=6.0
-pynput>=1.7
 PyMuPDF>=1.24
 winrt-Windows.Media.Ocr>=3.0
 winrt-Windows.Graphics.Imaging>=3.0

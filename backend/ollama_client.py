@@ -2,6 +2,7 @@
 import json
 import os
 import string
+import threading
 import time
 
 import requests
@@ -94,6 +95,64 @@ class OllamaNotRunning(Exception):
     pass
 
 
+class CancelToken:
+    """兼容 threading.Event 的流式取消令牌：置位时立即关闭底层 HTTP 连接，
+    毫秒级打断正在 socket.recv() 阻塞等待首字或下一行的 iter_lines()。"""
+
+    def __init__(self):
+        self._ev = threading.Event()
+        self._lock = threading.Lock()
+        self._resps = []
+
+    def is_set(self):
+        return self._ev.is_set()
+
+    def attach(self, resp):
+        if resp is None:
+            return
+        with self._lock:
+            if self._ev.is_set():
+                self._close_resp(resp)
+                return
+            self._resps.append(resp)
+
+    def detach(self, resp):
+        if resp is None:
+            return
+        with self._lock:
+            try:
+                self._resps.remove(resp)
+            except ValueError:
+                pass
+
+    @staticmethod
+    def _close_resp(resp):
+        try:
+            raw = getattr(resp, "raw", None)
+            fp = getattr(raw, "_fp", None) if raw is not None else None
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            if raw is not None:
+                try:
+                    raw.close()
+                except Exception:
+                    pass
+            resp.close()
+        except Exception:
+            pass
+
+    def set(self):
+        self._ev.set()
+        with self._lock:
+            resps = list(self._resps)
+            self._resps.clear()
+        for r in resps:
+            self._close_resp(r)
+
+
 def _retryable(exc):
     """连接错误、超时、5xx、429 视为瞬时故障可重试；其余（含非 429 的 4xx）不重试。"""
     if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
@@ -157,13 +216,15 @@ class OllamaClient:
     # 模型列表缓存（被 chat_model / has_model 共用，避免每次 HTTP /api/tags）
     _models_cache = {}  # {host: (ts, [models] or None)}
 
-    def status(self):
-        """返回服务与模型信息（含大小）；未运行时 running=False。"""
-        cached = self._status_cache.get(self.host)
-        if cached:
-            ttl = 30 if cached[1].get("running") else 5
-            if time.time() - cached[0] < ttl:
-                return cached[1]
+    def status(self, fresh=False):
+        """返回服务与模型信息（含大小）；未运行时 running=False。
+        在线结果缓存 30s，离线结果仅缓存 1.5s，避免刚启动或刚加载完模型被旧缓存误杀。"""
+        if not fresh:
+            cached = self._status_cache.get(self.host)
+            if cached:
+                ttl = 30 if cached[1].get("running") else 1.5
+                if time.time() - cached[0] < ttl:
+                    return cached[1]
         result = self._status_uncached()
         self._status_cache[self.host] = (time.time(), result)
         return result
@@ -175,7 +236,7 @@ class OllamaClient:
             return cached[1]
         try:
             s = _session_for(self.host)
-            r = s.get(f"{self.host}/api/tags", timeout=(0.6, 1.5))  # 本地探测快速失败：未就绪时不拖慢 get_status
+            r = s.get(f"{self.host}/api/tags", timeout=(1.0, 3.0))
             models = [m["name"] for m in r.json().get("models", [])]
         except Exception:
             models = None  # None 表示探测失败（与空列表区分）
@@ -186,7 +247,7 @@ class OllamaClient:
         """真实探测（不缓存）。"""
         try:
             s = _session_for(self.host)
-            r = s.get(f"{self.host}/api/tags", timeout=(0.6, 1.5))  # 本地探测快速失败：未就绪时不拖慢 get_status
+            r = s.get(f"{self.host}/api/tags", timeout=(1.0, 3.0))
             r.raise_for_status()
             data = r.json()
             models = [m["name"] for m in data.get("models", [])]
@@ -269,12 +330,13 @@ class OllamaClient:
         return n if n > 0 else None
 
     def chat(self, messages, stream_cb=None, options=None, think=False, model=None,
-             format=None):
+             format=None, cancel_event=None):
         """同步对话；stream_cb(token) 逐 token 回调，返回完整文本。
         think=False 关闭思考模式（qwen3 系模型思考会吃掉 num_predict 配额）。
         model: 覆盖默认对话模型（VL 模型 OCR 时需要指定为 qwen2.5vl）。
         format: JSON Schema dict 时写入请求 format 字段（Ollama 0.5+ 结构化输出，
-        解码层强约束模型只输出合规 JSON）；None 不传该字段，行为不变。"""
+        解码层强约束模型只输出合规 JSON）；None 不传该字段，行为不变。
+        cancel_event: threading.Event，流式输出期间置位即中断读取。"""
         payload = {
             "model": model or self.chat_model(),
             "messages": messages,
@@ -294,6 +356,8 @@ class OllamaClient:
                 opts["num_ctx"] = nctx
         if opts:
             payload["options"] = opts
+        if cancel_event is not None and cancel_event.is_set():
+            return ""
         s = _session_for(self.host)
         try:
             if stream_cb:
@@ -339,17 +403,33 @@ class OllamaClient:
                 content = msg["thinking"]  # 极端情况：只有思考输出
             return content
         full = []
-        for line in r.iter_lines():
-            if not line:
-                continue
-            data = json.loads(line.decode("utf-8"))
-            msg = data.get("message", {})
-            tok = msg.get("content", "")
-            if tok:
-                full.append(tok)
-                stream_cb(tok)
-            if data.get("done"):
-                break
+        if cancel_event is not None and hasattr(cancel_event, "attach"):
+            cancel_event.attach(r)
+        try:
+            for line in r.iter_lines():
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if not line:
+                    continue
+                data = json.loads(line.decode("utf-8"))
+                msg = data.get("message", {})
+                tok = msg.get("content", "")
+                if tok:
+                    full.append(tok)
+                    stream_cb(tok)
+                if data.get("done"):
+                    break
+        except Exception:
+            if cancel_event is not None and cancel_event.is_set():
+                return "".join(full)
+            raise
+        finally:
+            if cancel_event is not None and hasattr(cancel_event, "detach"):
+                cancel_event.detach(r)
+            try:
+                r.close()
+            except Exception:
+                pass
         return "".join(full)
 
     # ---------- 向量化 ----------

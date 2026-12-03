@@ -3,7 +3,21 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('frontend/dist', 'frontend/dist'), ('icon', 'icon')]
 binaries = []
-hiddenimports = []
+hiddenimports = [
+    'backend.dpapi',
+    'backend.knowledge.kb_mind',
+    'backend.knowledge.user_memory',
+    'backend.shihai',
+    'backend.shihai.adapters',
+    'backend.shihai.cli',
+    'backend.shihai.compat',
+    'backend.shihai.core',
+    'backend.shihai.hub',
+    'backend.shihai.mcp_server',
+    'backend.shihai.memview_page',
+    'backend.shihai.orchestrator',
+    'backend.shihai.server',
+]
 tmp_ret = collect_all('webview')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 # winrt（Windows 内置 OCR）为惰性导入，PyInstaller 静态分析收集不到，需显式收集；

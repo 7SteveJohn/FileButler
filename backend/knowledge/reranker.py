@@ -137,7 +137,7 @@ def _download_run():
 
 def delete_model():
     """删除模型文件（磁盘回收）；已加载的会话置失败位后重建即可，不需重启。"""
-    global _failed
+    global _sess, _tok, _failed, _load_error
     for key in _FILES:
         try:
             os.remove(_model_path(key))
@@ -145,7 +145,9 @@ def delete_model():
             pass
     with _lock:
         _sess = None
+        _tok = None
         _failed = False
+        _load_error = ""
     return {"ok": True}
 
 

@@ -11,34 +11,42 @@ def _esc(s):
 
 
 def docx_to_html(path):
-    """Word：段落（保留标题层级）+ 表格。"""
+    """Word：按文档原始流顺序输出段落（保留标题层级）与表格。"""
     from docx import Document
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
     doc = Document(path)
     parts = []
-    for p in doc.paragraphs:
-        t = p.text.strip()
-        if not t:
-            continue
-        # 部分段落（表格内、图片占位等）的 style 可能为 None
-        style = ((p.style.name if p.style else "") or "").lower()
-        if "heading 1" in style:
-            parts.append(f"<h1>{_esc(t)}</h1>")
-        elif "heading 2" in style:
-            parts.append(f"<h2>{_esc(t)}</h2>")
-        elif "heading 3" in style:
-            parts.append(f"<h3>{_esc(t)}</h3>")
-        elif "title" in style:
-            parts.append(f"<h1>{_esc(t)}</h1>")
-        else:
-            parts.append(f"<p>{_esc(t)}</p>")
-    for table in doc.tables[:10]:
-        rows = []
-        for r in table.rows[:200]:
-            cells = [_esc(c.text.strip()) for c in r.cells]
-            if any(cells):
-                rows.append("<tr>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
-        if rows:
-            parts.append("<table>" + "".join(rows) + "</table>")
+    tables_shown = 0
+    for child in doc.element.body.iterchildren():
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag == "p":
+            p = Paragraph(child, doc)
+            t = p.text.strip()
+            if not t:
+                continue
+            # 部分段落（表格内、图片占位等）的 style 可能为 None
+            style = ((p.style.name if p.style else "") or "").lower()
+            if "heading 1" in style or "标题 1" in style:
+                parts.append(f"<h1>{_esc(t)}</h1>")
+            elif "heading 2" in style or "标题 2" in style:
+                parts.append(f"<h2>{_esc(t)}</h2>")
+            elif "heading 3" in style or "标题 3" in style:
+                parts.append(f"<h3>{_esc(t)}</h3>")
+            elif "title" in style:
+                parts.append(f"<h1>{_esc(t)}</h1>")
+            else:
+                parts.append(f"<p>{_esc(t)}</p>")
+        elif tag == "tbl" and tables_shown < 15:
+            table = Table(child, doc)
+            tables_shown += 1
+            rows = []
+            for r in table.rows[:200]:
+                cells = [_esc(c.text.strip()) for c in r.cells]
+                if any(cells):
+                    rows.append("<tr>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
+            if rows:
+                parts.append("<table>" + "".join(rows) + "</table>")
     body = "".join(parts) or "<p class='fb-office-empty'>（文档没有可提取的文字内容）</p>"
     return f'<div class="fb-office">{body}</div>'
 

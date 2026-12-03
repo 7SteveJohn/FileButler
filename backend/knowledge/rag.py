@@ -6,6 +6,7 @@ FTS 词法通道不依赖任何模型：没装 Ollama 时「问答/检索」仍�
 带 history 的追问先用一次小模型调用把新问题改写成自包含检索词（失败一律回退原词）；
 返回结果附 rewritten_query 与 cited（校验过的引用编号），sources 带所在标题与页码/工作表定位。
 """
+import os
 import re
 
 from backend import db
@@ -15,14 +16,27 @@ from backend.ollama_client import OllamaNotRunning
 
 SYSTEM_PROMPT = (
     "你是本地知识库问答助手。请只依据用户提供的「资料」回答问题，用中文回答。"
+    "可以使用清晰的 Markdown 排版（如标题、列表、表格或代码块）。"
     "回答末尾列出你引用的资料编号，格式如：来源 [1][3]。"
     "如果资料不足以回答，直接说明知识库中没有相关内容，不要编造。"
+)
+
+SYSTEM_PROMPT_EN = (
+    "You are a local knowledge base assistant. Answer ONLY based on the provided 'Materials' in English. "
+    "Use clear Markdown formatting when helpful. "
+    "At the end of your answer, list the cited material numbers in the format: Sources [1][3]. "
+    "If the materials are insufficient, state honestly that the knowledge base lacks relevant information."
 )
 
 QA_TEMPLATE = """资料：
 {context}
 
 问题：{question}"""
+
+QA_TEMPLATE_EN = """Materials:
+{context}
+
+Question: {question}"""
 
 RRF_K = 60           # RRF 平滑常数：rank 差异对权重的区分度（成熟 RAG 通用值）
 FUSE_CHANNEL_K = 24  # 每路召回条数；融合后取 top-k
@@ -224,50 +238,53 @@ def _locator(text):
 
 
 def _parse_citations(answer, max_index):
-    """解析答案末尾「来源 [n]」的引用编号：只认最后一个「来源」之后的部分，
-    过滤越界编号（<1 或 >资料条数）并去重；没有「来源」标记视为无引用。"""
-    pos = (answer or "").rfind("来源")
+    """解析答案末尾「来源 [n]」或英文「Sources [n]」的引用编号：
+    只认最后一个标记之后的部分，过滤越界编号并去重；没有来源标记视为无引用。"""
+    txt = answer or ""
+    pos = max(txt.rfind("来源"), txt.rfind("Sources"), txt.rfind("Source"))
     if pos < 0:
         return []
     out = []
-    for m in _CITE_RE.finditer(answer[pos:]):
+    for m in _CITE_RE.finditer(txt[pos:]):
         n = int(m.group(1))
         if 1 <= n <= max_index and n not in out:
             out.append(n)
     return out
 
 
-def ask(query, k=8, stream_cb=None, history=None, scope=None):
+def _call_chat(client, messages, stream_cb=None, options=None, think=False,
+               model=None, cancel_event=None):
+    """兼容仅接受基础签名的测试 stub：仅当 cancel_event/model 非空时才传入关键字参数。"""
+    kw = {}
+    if options is not None:
+        kw["options"] = options
+    if think is not None:
+        kw["think"] = think
+    if model:
+        kw["model"] = model
+    if cancel_event is not None:
+        kw["cancel_event"] = cancel_event
+    return client.chat(messages, stream_cb=stream_cb, **kw)
+
+
+def _is_en_ui():
+    try:
+        return (db.get_setting("ui_lang", "zh-CN") or "zh-CN").lower().startswith("en")
+    except Exception:
+        return False
+
+
+def ask(query, k=8, stream_cb=None, history=None, scope=None, cancel_event=None):
     """
     知识库问答。stream_cb(token) 逐段回调；返回 {"answer", "sources", "mode",
-    "rewritten_query", "cited"}。rewritten_query 是检索实际用的词（改写未发生时
-    等于原 query）；cited 是答案引用编号校验过滤后的列表。
-    scope 限定库文件夹/单文件，None 即全库。
+    "rewritten_query", "cited", "facts_used"}。
+    scope 限定库文件夹/单文件/多选路径/专题/标签，None 即全库。
     """
     client = llm.get_chat_client()
     if not llm.chat_available():
         raise OllamaNotRunning("对话模型不可用：" + llm.chat_status()["reason"])
 
-    # 多轮检索改写：追问（"它作者是谁"）拿原词去检索必失败，先让小模型把
-    # 最近对话+新问题压成自包含检索词。清单意图直接返回文件列表，不值得为它
-    # 多付一次模型调用；改写失败一律回退原 query（见 _rewrite_query）。
-    rewritten = ""
-    if history and not _is_list_intent(query):
-        rewritten = _rewrite_query(client, query, history) or ""
-    search_query = rewritten or query
-
-    picked, mode, _qv = _retrieve(search_query, RERANK_POOL if reranker.active() else k,
-                                  scope)
-    rows = _rows_in_order(picked) if picked else {}
-    if reranker.active() and picked:
-        picked = _apply_rerank(search_query, picked, rows, k)
-    picked = [(score, rows[cid]) for cid, score in picked if cid in rows]
-    # 注意：不再把 img_index（图片描述）混入 KB 问答——
-    # 用户只加文本文件夹时，QQMusic 封面/应用图标等全盘图片描述会污染答案
-    # 图片语义检索走独立的 search() API（Files 页"图片语义搜索"）
-
-    # list intent 优先：用户明确问"知识库里有什么文件/什么文档"时直接返回文件清单
-    # 防止旧残留索引（如 README.md/截图等）被命中回答，跑题
+    # list intent 最先判断：避免白白跑向量检索与 CPU Rerank 再丢弃
     if _is_list_intent(query):
         listing = _list_kb_files(limit=20, scope=scope)
         if listing:
@@ -278,20 +295,69 @@ def ask(query, k=8, stream_cb=None, history=None, scope=None):
         if stream_cb:
             stream_cb(answer)
         return {"answer": answer, "sources": [], "mode": "list",
-                "rewritten_query": search_query, "cited": []}
+                "rewritten_query": query, "cited": [], "facts_used": []}
+
+    # 多轮检索改写：追问（"它作者是谁"）拿原词去检索必失败
+    rewritten = ""
+    if history and not (cancel_event is not None and cancel_event.is_set()):
+        rewritten = _rewrite_query(client, query, history) or ""
+    if cancel_event is not None and cancel_event.is_set():
+        return {"answer": "", "sources": [], "mode": "cancelled",
+                "rewritten_query": rewritten or query, "cited": [], "facts_used": []}
+    search_query = rewritten or query
+
+    picked, mode, _qv = _retrieve(search_query, RERANK_POOL if reranker.active() else k,
+                                  scope)
+    if cancel_event is not None and cancel_event.is_set():
+        return {"answer": "", "sources": [], "mode": "cancelled",
+                "rewritten_query": search_query, "cited": [], "facts_used": []}
+    rows = _rows_in_order(picked) if picked else {}
+    if reranker.active() and picked:
+        picked = _apply_rerank(search_query, picked, rows, k)
+    picked = [(score, rows[cid]) for cid, score in picked if cid in rows]
+
+    # 知识库 2.0：检索活跃/置顶知识卡作为额外参考知识
+    facts_used = []
+    try:
+        from backend.knowledge import kb_mind
+        facts_used = kb_mind.search_facts(search_query, limit=4, include_pinned=True)
+    except Exception:
+        facts_used = []
+
+    # 个人长期记忆轨（Shihai）：与文档知识卡双轨互补，关闭开关时返回空串
+    user_mem_card = ""
+    try:
+        from backend.knowledge import user_memory
+        if user_memory.is_enabled():
+            user_mem_card = user_memory.get_card(cue=search_query, budget=400)
+    except Exception:
+        user_mem_card = ""
 
     sources = []
-    if not picked:
-        # 0 命中 fallback：用户问"什么文件/什么文档"时直接返回 KB 文件清单
-        # 否则提示"未检索到"
-        if _is_list_intent(query):
-            listing = _list_kb_files(limit=20, scope=scope)
-            if listing:
-                answer = "知识库里已有以下文件（前 20 个）：\n" + "\n".join(
-                    f"  - {p}" for p in listing)
-            else:
-                answer = "知识库里还没有任何文件（点「+ 添加文件夹」索引文档后即可问答）。"
-        elif scope:
+    if not picked and not facts_used:
+        try:
+            from backend.knowledge import user_memory
+            if user_memory.is_enabled() and user_memory.extract_explicit_remember(query):
+                res_mem = user_memory.on_qa_turn(query, "")
+                is_en = _is_en_ui()
+                if res_mem.get("ok"):
+                    answer = (
+                        f"Remembered: {res_mem.get('text', '')}"
+                        if is_en else f"已记住：{res_mem.get('text', '')}"
+                    )
+                else:
+                    reason = res_mem.get("reason") or ""
+                    answer = (
+                        f"Memory not saved ({reason or 'skipped'})."
+                        if is_en else f"未写入个人记忆（{reason or '已跳过'}）。"
+                    )
+                if stream_cb:
+                    stream_cb(answer)
+                return {"answer": answer, "sources": [], "mode": mode,
+                        "rewritten_query": search_query, "cited": [], "facts_used": []}
+        except Exception:
+            pass
+        if scope:
             answer = ("在限定的范围内没有检索到相关内容。可以取消范围限制（切回「全部文档」）"
                       "或换个说法再问一次。")
         else:
@@ -299,50 +365,281 @@ def ask(query, k=8, stream_cb=None, history=None, scope=None):
         if stream_cb:
             stream_cb(answer)
         return {"answer": answer, "sources": [], "mode": mode,
-                "rewritten_query": search_query, "cited": []}
+                "rewritten_query": search_query, "cited": [], "facts_used": []}
 
-    # 按文件聚合：同文件的块相邻、文件之间按最高分排序——避免相关度
-    # 稍低的同文件块把别的文件整体挤出上下文，也让模型按来源整段阅读
+    # 按文件聚合：文件之间按最高分降序，同文件内按块序号 seq 升序还原本来段落顺序
     groups, best = {}, {}
+    used_cids = set()
     for score, row in picked:
         p = row["file_path"]
         groups.setdefault(p, []).append((score, row))
         best[p] = max(best.get(p, 0.0), score)
-    ordered = [item for p in sorted(groups, key=lambda x: -best[x])
-               for item in sorted(groups[p], key=lambda x: -x[0])]
+        if row.get("id") is not None:
+            used_cids.add(row["id"])
+    ordered = []
+    for p in sorted(groups, key=lambda x: -best[x]):
+        items_p = sorted(groups[p], key=lambda x: x[1].get("seq", 0))
+        ordered.extend(items_p)
 
     ctx_parts = []
-    for i, (score, row) in enumerate(ordered, 1):
-        snippet = row["text"][:1200]
-        ctx_parts.append(f"[{i}] (来源: {row['file_path']})\n{snippet}")
-        title, body = _split_prefix(row["text"])
+    total_chars = 0
+    for score, row in ordered:
+        raw_text = row["text"] or ""
+        snippet = raw_text[:1200]
+        # 对真实库分块附带 ±1 相邻块上下文，减少跨块断句但不改变引用编号与 sources 数量
+        fid = row.get("file_id")
+        rseq = row.get("seq")
+        if fid is not None and rseq is not None and total_chars + len(snippet) < 9200:
+            try:
+                adj = []
+                for nr in db.neighbor_chunks(fid, [rseq - 1, rseq + 1]):
+                    nid = nr.get("id")
+                    ntext = (nr.get("text") or "").strip()
+                    if nid is not None and nid not in used_cids and ntext:
+                        used_cids.add(nid)
+                        tag = "上文" if nr["seq"] < rseq else "下文"
+                        adj.append(f"[{tag}] {ntext[:350]}")
+                if adj:
+                    snippet = snippet + "\n" + "\n".join(adj)
+            except Exception:
+                pass
+        if total_chars + len(snippet) > 10000 and ctx_parts:
+            break
+        idx = len(sources) + 1
+        ctx_parts.append(f"[{idx}] (来源: {row['file_path']})\n{snippet}")
+        total_chars += len(snippet)
+        title, body = _split_prefix(raw_text)
         sources.append({
-            "index": i,
+            "index": idx,
             "file": row["file_path"],
             "score": round(score, 4),
             "title": title,
-            "locator": _locator(row["text"]),
+            "locator": _locator(raw_text),
             "snippet": body[:200],
         })
 
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if facts_used:
+        fact_lines = []
+        for f in facts_used:
+            loc = f"（来源：{f['src_path']} {f['locator']}）".strip() if f.get("src_path") else ""
+            fact_lines.append(f"- [{f.get('topic', '通用')}] {f['text']} {loc}".strip())
+        ctx_parts.append("【知识卡（常驻置顶 / 关联结论）】\n" + "\n".join(fact_lines))
+
+    is_en = _is_en_ui()
+    if user_mem_card:
+        try:
+            from backend.knowledge import user_memory
+            sec = user_memory.format_memory_section(user_mem_card, is_en=is_en)
+            if sec:
+                ctx_parts.append(sec)
+        except Exception:
+            pass
+
+    sys_prompt = SYSTEM_PROMPT_EN if is_en else SYSTEM_PROMPT
+    tpl = QA_TEMPLATE_EN if is_en else QA_TEMPLATE
+    messages = [{"role": "system", "content": sys_prompt}]
     for h in (history or [])[-6:]:  # 保留最近 3 轮对话
         messages.append({"role": h["role"], "content": h["content"]})
-    messages.append({"role": "user", "content": QA_TEMPLATE.format(
+    messages.append({"role": "user", "content": tpl.format(
         context="\n\n".join(ctx_parts), question=query)})
 
-    # num_predict 封顶：RAG 答案几百字足够，防模型跑飞时无界生成拖死会话
-    # （封顶切断比无限等更可接受；流式下用户早看到了前面的内容）
-    answer = client.chat(messages, stream_cb=stream_cb,
-                         options={"temperature": 0.3, "num_predict": 1024})
+    answer = _call_chat(
+        client, messages, stream_cb=stream_cb,
+        options={"temperature": 0.3, "num_predict": 1200},
+        cancel_event=cancel_event,
+    )
+    if answer and not (cancel_event is not None and cancel_event.is_set()):
+        try:
+            import threading
+            from backend.knowledge import user_memory
+            if user_memory.is_enabled():
+                threading.Thread(
+                    target=user_memory.on_qa_turn,
+                    args=(query, answer),
+                    daemon=True,
+                ).start()
+        except Exception:
+            pass
     return {"answer": answer, "sources": sources, "mode": mode,
             "rewritten_query": search_query,
+            "cited": _parse_citations(answer, len(sources)),
+            "facts_used": facts_used}
+
+
+def run_action(action, scope=None, stream_cb=None, cancel_event=None):
+    """NotebookLM 式多文档一键研读动作：overview(导读) | compare(横向对比) | extract(要点与待办)。"""
+    client = llm.get_chat_client()
+    if not llm.chat_available():
+        raise OllamaNotRunning("对话模型不可用：" + llm.chat_status()["reason"])
+
+    allowed = db.chunk_ids_in_scope(scope)
+    conn = db.get_conn()
+    try:
+        if allowed is not None:
+            if not allowed:
+                msg = "当前选定范围内没有已索引的文档内容，请先勾选或索引文档。"
+                if stream_cb:
+                    stream_cb(msg)
+                return {"answer": msg, "sources": [], "action": action, "cited": []}
+            marks = ",".join("?" * len(allowed))
+            rows = conn.execute(
+                f"SELECT c.id, c.file_id, c.seq, c.text, f.path AS file_path "
+                f"FROM chunks c JOIN kb_files f ON f.id=c.file_id "
+                f"WHERE c.id IN ({marks}) ORDER BY c.file_id, c.seq LIMIT 80",
+                sorted(allowed),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT c.id, c.file_id, c.seq, c.text, f.path AS file_path "
+                "FROM chunks c JOIN kb_files f ON f.id=c.file_id "
+                "WHERE f.status='ok' ORDER BY c.file_id DESC, c.seq LIMIT 80"
+            ).fetchall()
+    finally:
+        conn.close()
+
+    if not rows:
+        msg = "知识库中暂无已索引文档，请先添加并索引文件夹。"
+        if stream_cb:
+            stream_cb(msg)
+        return {"answer": msg, "sources": [], "action": action, "cited": []}
+
+    # 按文件聚合（1 份文档 = 1 个清晰编号与真实文件名），防止同一文档分块被拆成"资料1/资料2/资料3"
+    by_file = {}
+    for r in rows:
+        d = dict(r)
+        by_file.setdefault(d["file_path"], []).append(d)
+
+    max_docs = 8 if action == "compare" else 10
+    per_doc_budget = 1400 if len(by_file) <= 6 else 1000
+    ctx_parts, sources, total_chars = [], [], 0
+    for fp, lst in list(by_file.items())[:max_docs]:
+        fname = os.path.basename(fp)
+        merged = "\n".join((x["text"] or "") for x in lst[:3])[:per_doc_budget]
+        if total_chars + len(merged) > 10500 and ctx_parts:
+            break
+        idx = len(sources) + 1
+        ctx_parts.append(f"[{idx}] 文档：{fname}\n{merged}")
+        total_chars += len(merged)
+        _, body = _split_prefix(lst[0]["text"] or "")
+        sources.append({
+            "index": idx, "file": fp, "score": 1.0,
+            "title": fname, "locator": _locator(lst[0]["text"] or ""), "snippet": body[:200],
+        })
+
+    prompts_zh = {
+        "overview": "请基于以上文档生成一份结构化研读导读：1. 核心主题与定位；2. 各文档关键脉络（用真实文件名）；3. 值得深挖的问题清单（3-5条）。末尾附 来源 [n]。",
+        "compare": (
+            "请对以上多份文档做高可读性的**去同求异**对比，严格遵守以下排版规则：\n"
+            "1. 先用 2~3 句话概括所有文档的**共同点**（严禁把各文档完全相同的基础信息在表格里重复填多遍）。\n"
+            "2. 再输出一张**紧凑 Markdown 表格**：**每一行是一份文档（第一列写简短真实文件名，不要写“资料1/资料2”）**，列只放 **3~4 个最有区分度的差异维度**（如：版本定位/侧重点、核心差异与删改、突出亮点/短板），总列数严禁超过 5 列。\n"
+            "3. 最后给出 2~3 条明确的**选用/优化建议**，末尾标注引用 [n]。"
+        ),
+        "extract": "请从以上文档中提取关键事实、核心数据/指标、重要日期与待办/风险事项，按条理清晰的 Markdown 清单输出。末尾附 来源 [n]。",
+    }
+    prompts_en = {
+        "overview": "Generate a structured reading guide based on the documents above: 1. Core thesis, 2. Document structure (use real filenames), 3. 3-5 key follow-up questions. Cite Sources [n] at the end.",
+        "compare": (
+            "Compare the documents above focusing on **meaningful differences** (do NOT repeat identical baseline fields across every document):\n"
+            "1. Start with a 2-3 sentence summary of what all documents share.\n"
+            "2. Output a **compact Markdown table** where **each ROW is one document (first column = short real filename)** and columns are **3-4 key differentiating dimensions** (max 5 columns total).\n"
+            "3. End with 2-3 actionable recommendations and cite Sources [n]."
+        ),
+        "extract": "Extract key facts, core figures/metrics, dates, and action items/risks as a structured Markdown checklist. Cite Sources [n] at the end.",
+    }
+    is_en = _is_en_ui()
+    pmap = prompts_en if is_en else prompts_zh
+    q = pmap.get(action, pmap["overview"])
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT_EN if is_en else SYSTEM_PROMPT},
+        {"role": "user", "content": (QA_TEMPLATE_EN if is_en else QA_TEMPLATE).format(
+            context="\n\n".join(ctx_parts), question=q)},
+    ]
+    answer = _call_chat(
+        client, messages, stream_cb=stream_cb,
+        options={"temperature": 0.25, "num_predict": 2200},
+        cancel_event=cancel_event,
+    )
+    return {"answer": answer, "sources": sources, "action": action,
             "cited": _parse_citations(answer, len(sources))}
+
+
+def ask_attachment(prompt, file_path=None, image_b64=None, stream_cb=None, cancel_event=None):
+    """临时截图粘贴（Ctrl+V）或单文件直传问答：不入库即可就地分析。"""
+    import base64
+    import os
+    import tempfile
+    from backend.knowledge import imgsearch, parsers, winocr
+
+    if not llm.chat_available():
+        raise OllamaNotRunning("对话模型不可用：" + llm.chat_status()["reason"])
+    client = llm.get_chat_client()
+    q = (prompt or "").strip() or "请分析并总结这份内容的核心要点。"
+
+    if image_b64:
+        raw_b64 = image_b64.split(",", 1)[1] if "," in image_b64 else image_b64
+        can_vl = (llm.mode() == "api") or imgsearch.vl_ready()
+        if can_vl:
+            vl_mod = None if llm.mode() == "api" else imgsearch.vl_model()
+            msgs = [{"role": "user", "content": q, "images": [raw_b64]}]
+            if llm.mode() == "api":
+                msgs = [{"role": "user", "content": [
+                    {"type": "text", "text": q},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{raw_b64}"}},
+                ]}]
+            ans = _call_chat(client, msgs, stream_cb=stream_cb,
+                             options={"temperature": 0.2, "num_predict": 1000},
+                             model=vl_mod, cancel_event=cancel_event)
+            return {"answer": ans, "sources": [], "mode": "vision", "cited": []}
+        # 降级：Windows 内置 OCR 提字后送文本模型作答
+        fd, tmp = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        try:
+            with open(tmp, "wb") as f:
+                f.write(base64.b64decode(raw_b64))
+            ocr_text = winocr.ocr_file(tmp) if winocr.available() else ""
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if not (ocr_text or "").strip():
+            msg = "未检测到可用的视觉模型，且系统 OCR 未识别出图片中的文字。请在设置页安装视觉模型（如 qwen2.5vl）或切换到支持多模态的云端模型。"
+            if stream_cb:
+                stream_cb(msg)
+            return {"answer": msg, "sources": [], "mode": "vision_fallback", "cited": []}
+        ans = _call_chat(
+            client,
+            [{"role": "system", "content": "用户粘贴了一张截图，以下是本地 OCR 提取的图中文字，请结合文字回答用户问题。"},
+             {"role": "user", "content": f"图中文字：\n{ocr_text[:8000]}\n\n问题：{q}"}],
+            stream_cb=stream_cb, options={"temperature": 0.2, "num_predict": 1000},
+            cancel_event=cancel_event,
+        )
+        return {"answer": ans, "sources": [], "mode": "ocr", "cited": []}
+
+    if file_path and os.path.isfile(file_path):
+        text = parsers.parse_file(file_path) or ""
+        if not text.strip():
+            msg = f"未能从 {os.path.basename(file_path)} 提取到正文内容（可能是扫描件或暂不支持的格式）。"
+            if stream_cb:
+                stream_cb(msg)
+            return {"answer": msg, "sources": [], "mode": "attachment", "cited": []}
+        ans = _call_chat(
+            client,
+            [{"role": "system", "content": "请依据提供的临时文档正文准确回答用户提问，用 Markdown 清晰呈现。"},
+             {"role": "user", "content": f"文档：{os.path.basename(file_path)}\n\n{text[:10000]}\n\n问题：{q}"}],
+            stream_cb=stream_cb, options={"temperature": 0.2, "num_predict": 1200},
+            cancel_event=cancel_event,
+        )
+        return {"answer": ans,
+                "sources": [{"index": 1, "file": file_path, "score": 1.0,
+                             "title": os.path.basename(file_path), "locator": "", "snippet": text[:200]}],
+                "mode": "attachment", "cited": [1]}
+    return {"error": "未提供有效附件或截图"}
 
 
 _LIST_META_RE = re.compile(
     r"(?:知识库|库里|资料库|已索引).*(?:有什么|有哪些|有些什么|有那些|全部|所有|列表|清单)"
-    r"|(?:有什么|有哪些|有些什么|有那些|列出|列一下|查看|看看)\s*(?:文件|文档|资料)"
+    r"|(?:有什么|有哪些|有些什么|有那些|列出|列一下|查看|看看)\s*(?:全部|所有)?\s*(?:文件|文档|资料)"
     r"|^(?:全部文件|所有文件|文件列表|文件清单|文档列表|文档清单|看过什么|list\s+files?|all\s+files?)\s*[?？。!！]*$",
     re.I,
 )

@@ -150,8 +150,85 @@ CREATE TABLE IF NOT EXISTS kb_files (
     size INTEGER,
     hash TEXT,
     status TEXT DEFAULT 'ok',
-    parse_ver TEXT       -- 解析管线版本（parsers.PARSE_VER），不一致则下次索引自动重解析
+    parse_ver TEXT,      -- 解析管线版本（parsers.PARSE_VER），不一致则下次索引自动重解析
+    err TEXT,            -- 解析/嵌入失败原因（供前端展示与重试）
+    embed_model TEXT     -- 生成向量时使用的 embedding 模型标识（防换模型混检）
 );
+CREATE TABLE IF NOT EXISTS kb_collections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    description TEXT DEFAULT '',
+    color TEXT DEFAULT '#0a7d54',
+    created_at REAL
+);
+CREATE TABLE IF NOT EXISTS kb_collection_files (
+    collection_id INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    added_at REAL,
+    PRIMARY KEY (collection_id, path)
+);
+CREATE TABLE IF NOT EXISTS kb_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    src_path TEXT NOT NULL,
+    dst_target TEXT NOT NULL,
+    dst_path TEXT DEFAULT '',
+    link_type TEXT DEFAULT 'wikilink'
+);
+CREATE TABLE IF NOT EXISTS kb_facts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fid TEXT UNIQUE NOT NULL,
+    topic TEXT DEFAULT '通用',
+    tier TEXT DEFAULT 'note',           -- core | note | temp
+    text TEXT NOT NULL,
+    btext TEXT,
+    quote TEXT DEFAULT '',
+    src_path TEXT DEFAULT '',
+    locator TEXT DEFAULT '',
+    pinned INTEGER DEFAULT 0,
+    state TEXT DEFAULT 'active',        -- active | superseded | dead
+    superseded_by TEXT DEFAULT '',
+    mentions INTEGER DEFAULT 1,
+    created_at REAL,
+    updated_at REAL,
+    vec BLOB
+);
+CREATE TABLE IF NOT EXISTS kb_fact_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fid TEXT NOT NULL,
+    kind TEXT NOT NULL,                 -- add | edit | pin | tier | supersede | invalidate | restore | mention
+    payload TEXT NOT NULL,
+    ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kb_shadow (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,               -- ADD | UPDATE | SUPERSEDE
+    topic TEXT DEFAULT '通用',
+    tier TEXT DEFAULT 'note',
+    text TEXT NOT NULL,
+    quote TEXT DEFAULT '',
+    src_path TEXT DEFAULT '',
+    locator TEXT DEFAULT '',
+    target_fid TEXT DEFAULT '',
+    reason TEXT DEFAULT '',
+    status TEXT DEFAULT 'pending',      -- pending | approved | dismissed
+    created_at REAL
+);
+CREATE TABLE IF NOT EXISTS kb_manual_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    src_id TEXT NOT NULL,
+    dst_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    UNIQUE(src_id, dst_id)
+);
+CREATE INDEX IF NOT EXISTS idx_kblinks_src ON kb_links(src_path);
+CREATE INDEX IF NOT EXISTS idx_kblinks_dst ON kb_links(dst_path);
+CREATE INDEX IF NOT EXISTS idx_kbmanuallinks_src ON kb_manual_links(src_id);
+CREATE INDEX IF NOT EXISTS idx_kbmanuallinks_dst ON kb_manual_links(dst_id);
+CREATE INDEX IF NOT EXISTS idx_kbfacts_state ON kb_facts(state);
+CREATE INDEX IF NOT EXISTS idx_kbfacts_topic ON kb_facts(topic);
+CREATE INDEX IF NOT EXISTS idx_kbevents_fid ON kb_fact_events(fid);
+CREATE INDEX IF NOT EXISTS idx_kbshadow_status ON kb_shadow(status);
 CREATE TABLE IF NOT EXISTS chunks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     file_id INTEGER NOT NULL,
@@ -267,6 +344,16 @@ def _connect():
     with _live_lock:
         _live_conns[conn] = threading.current_thread()
     return conn
+
+
+def _close_direct(conn):
+    """关闭由 _connect() 直接打开的非复用连接，并同步从 _live_conns 摘除，防止死引用堆积。"""
+    with _live_lock:
+        _live_conns.pop(conn, None)
+    try:
+        conn.close()
+    except Exception:
+        pass
 
 
 def _reap_conns(force=False):
@@ -462,7 +549,7 @@ def switch_data_dir(new_dir, overwrite=False, mode="copy", on_status=None):
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.commit()
         finally:
-            conn.close()
+            _close_direct(conn)
 
         say("复制数据库（在线 backup API，目标库一步成型）")
         try:
@@ -475,7 +562,7 @@ def switch_data_dir(new_dir, overwrite=False, mode="copy", on_status=None):
                 try:
                     src.backup(dst, pages=-1)
                 finally:
-                    src.close()
+                    _close_direct(src)
             finally:
                 dst.close()
         except (sqlite3.Error, OSError) as e:
@@ -504,17 +591,87 @@ def switch_data_dir(new_dir, overwrite=False, mode="copy", on_status=None):
             except OSError:
                 pass  # 缩略图仅是缓存，失败可忽略（会自动重新生成）
 
+        say("迁移个人长期记忆")
+        try:
+            _migrate_shihai_dir(APP_DIR, new_dir, overwrite=overwrite)
+        except (sqlite3.Error, OSError) as e:
+            return {"ok": False, "error": f"迁移个人长期记忆失败：{e}"}
+
         say("切换指针")
         set_data_dir(new_dir)
         _apply_data_dir()
         close_all_conns()  # 各线程缓存的连接指向旧库文件，必须失效
         vec_index.invalidate()
         img_vec_index.invalidate()
+        try:
+            from backend.knowledge import user_memory
+            user_memory.reset_memory()
+        except Exception:
+            pass
         if mode == "move":
             set_setting("pending_delete_dir", old_dir)
 
     say("完成")
     return {"ok": True, "new_dir": new_dir, "mode": mode}
+
+
+def _migrate_shihai_dir(old_dir, new_dir, overwrite=False):
+    """同步迁移 `<old_dir>/shihai/` 到 `<new_dir>/shihai/`（在线 backup + 附属文件拷贝）。"""
+    old_shihai = os.path.join(old_dir, "shihai")
+    if not os.path.isdir(old_shihai):
+        return
+    new_shihai = os.path.join(new_dir, "shihai")
+    os.makedirs(new_shihai, exist_ok=True)
+
+    lock = None
+    try:
+        from backend.knowledge import user_memory
+        mem = user_memory.get_memory()
+        if os.path.normcase(os.path.abspath(mem.data_dir)) == os.path.normcase(os.path.abspath(old_shihai)):
+            lock = mem._lock
+    except Exception:
+        lock = None
+
+    def _do_copy():
+        old_mem_db = os.path.join(old_shihai, "memory.db")
+        dst_mem_db = os.path.join(new_shihai, "memory.db")
+        if os.path.isfile(old_mem_db):
+            if overwrite:
+                for suf in ("", "-wal", "-shm"):
+                    p = dst_mem_db + suf
+                    if os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+            src_c = sqlite3.connect(old_mem_db, timeout=30)
+            try:
+                try:
+                    src_c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+                dst_c = sqlite3.connect(dst_mem_db, timeout=30)
+                try:
+                    src_c.backup(dst_c, pages=-1)
+                finally:
+                    dst_c.close()
+            finally:
+                src_c.close()
+
+        for sub in ("memory_raw", "memory_md", "memory_snapshot", "namespaces"):
+            sp = os.path.join(old_shihai, sub)
+            if os.path.isdir(sp):
+                shutil.copytree(sp, os.path.join(new_shihai, sub), dirs_exist_ok=True)
+
+        shadow_src = os.path.join(old_shihai, "memory_shadow.jsonl")
+        if os.path.isfile(shadow_src):
+            shutil.copy2(shadow_src, os.path.join(new_shihai, "memory_shadow.jsonl"))
+
+    if lock is not None:
+        with lock:
+            _do_copy()
+    else:
+        _do_copy()
 
 
 def consume_pending_delete_dir():
@@ -585,6 +742,10 @@ def init_db():
             kcols = {r[1] for r in conn.execute("PRAGMA table_info(kb_files)")}
             if "parse_ver" not in kcols:
                 conn.execute("ALTER TABLE kb_files ADD COLUMN parse_ver TEXT")
+            if "err" not in kcols:
+                conn.execute("ALTER TABLE kb_files ADD COLUMN err TEXT")
+            if "embed_model" not in kcols:
+                conn.execute("ALTER TABLE kb_files ADD COLUMN embed_model TEXT")
             conn.executemany(
                 "UPDATE chunks SET btext=? WHERE id=?",
                 [(chunk_btext(r["text"]), r["id"]) for r in conn.execute(
@@ -615,10 +776,12 @@ def init_db():
             conn.commit()
             _ensure_fts(conn)
             _ensure_chunk_fts(conn)
+            _ensure_kb_facts_fts(conn)
             conn.commit()
             _check_chunk_fts_consistency(conn)
+            _check_kb_facts_fts_consistency(conn)
         finally:
-            conn.close()
+            _close_direct(conn)
 
 
 def ensure_fts():
@@ -630,7 +793,7 @@ def ensure_fts():
         _ensure_fts(conn)
         conn.commit()
     finally:
-        conn.close()
+        _close_direct(conn)
 
 
 def _ensure_fts(conn):
@@ -698,7 +861,7 @@ def _check_fts_consistency():
             n = conn.execute("SELECT COUNT(*) c FROM file_index").fetchone()["c"]
             f = conn.execute("SELECT COUNT(*) c FROM file_fts").fetchone()["c"]
         finally:
-            conn.close()
+            _close_direct(conn)
         if n != f:
             _fts_rebuild_async()
     except Exception as e:
@@ -737,10 +900,7 @@ def _fts_rebuild_async():
             print("[fts] background rebuild failed:", e)
         finally:
             if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                _close_direct(conn)
             _fts_rebuilding = False
             _fts_rebuild_lock.release()
 
@@ -853,22 +1013,61 @@ _SQL_CHUNK_FTS = ("SELECT rowid AS id FROM chunk_fts WHERE chunk_fts MATCH ?{con
 
 def _scope_where(scope, rowid_col):
     """知识库检索范围 → (SQL 条件, 参数)；空范围返回 (None, []) 即全库。
-    scope: {"folder_id": int} 或 {"path": str}。rowid_col 是该表指向 chunk 的列名
-    （chunk_fts 用 rowid，chunks 用 id）——列名来自内部常量，不接用户输入。"""
+    scope 支持：
+      - {"folder_id": int}
+      - {"path": str}
+      - {"paths": [str, ...]}       （工作台勾选多文件）
+      - {"collection_id": int}      （专题笔记本）
+      - {"tag_ids": [int, ...]}     （按标签筛选）
+    支持多项组合（取交集）；若显式传入空列表过滤则严格返回不命中任何行，绝不回退全库。"""
     if not scope:
         return None, []
+    sub_conds, params = [], []
     try:
         fid = int(scope.get("folder_id") or 0)
     except (TypeError, ValueError):
         fid = 0
     if fid:
-        return (f"{rowid_col} IN (SELECT id FROM chunks WHERE file_id IN "
-                f"(SELECT id FROM kb_files WHERE folder_id=?))", [fid])
+        sub_conds.append("f.folder_id=?")
+        params.append(fid)
     path = (scope.get("path") or "").strip()
     if path:
-        return (f"{rowid_col} IN (SELECT id FROM chunks WHERE file_id IN "
-                f"(SELECT id FROM kb_files WHERE path=?))", [path])
-    return None, []
+        sub_conds.append("f.path=?")
+        params.append(path)
+    if "paths" in scope and scope.get("paths") is not None:
+        plist = [str(p).strip() for p in scope["paths"] if str(p).strip()]
+        if not plist:
+            return "1=0", []
+        marks = ",".join("?" * len(plist))
+        sub_conds.append(f"f.path IN ({marks})")
+        params.extend(plist)
+    if scope.get("collection_id"):
+        try:
+            cid = int(scope["collection_id"])
+            sub_conds.append(
+                "EXISTS(SELECT 1 FROM kb_collection_files cf "
+                "WHERE cf.collection_id=? AND cf.path=f.path)")
+            params.append(cid)
+        except (TypeError, ValueError):
+            return "1=0", []
+    if "tag_ids" in scope and scope.get("tag_ids") is not None:
+        tlist = []
+        for x in scope["tag_ids"]:
+            try:
+                tlist.append(int(x))
+            except (TypeError, ValueError):
+                pass
+        if not tlist:
+            return "1=0", []
+        marks = ",".join("?" * len(tlist))
+        sub_conds.append(
+            f"EXISTS(SELECT 1 FROM file_tags ft WHERE ft.path=f.path AND ft.tag_id IN ({marks}))")
+        params.extend(tlist)
+    if not sub_conds:
+        return None, []
+    cond_sql = " AND ".join(sub_conds)
+    return (f"{rowid_col} IN (SELECT c2.id FROM chunks c2 "
+            f"JOIN kb_files f ON f.id=c2.file_id WHERE {cond_sql})", params)
 
 
 def chunk_ids_in_scope(scope):
@@ -1137,7 +1336,7 @@ class VectorIndex:
             try:
                 rows = conn.execute(self._select_sql).fetchall()
             finally:
-                conn.close()
+                _close_direct(conn)
             if not rows:
                 self._ids = np.empty(0, dtype=np.int64)
                 self._matrix = np.empty((0, 0), dtype=np.float32)
@@ -1218,6 +1417,194 @@ class VectorIndex:
 
 vec_index = VectorIndex("SELECT id, vec FROM chunks WHERE vec IS NOT NULL")
 img_vec_index = VectorIndex("SELECT rowid AS id, vec FROM img_index WHERE vec IS NOT NULL")
+fact_vec_index = VectorIndex("SELECT id, vec FROM kb_facts WHERE state='active' AND vec IS NOT NULL")
+
+
+def _ensure_kb_facts_fts(conn):
+    """kb_facts_fts（独立 FTS5 表 + 显式触发器，与 chunk_fts 同形态）。"""
+    try:
+        conn.executescript("""
+CREATE VIRTUAL TABLE IF NOT EXISTS kb_facts_fts USING fts5(
+    btext, tokenize='unicode61');
+CREATE TRIGGER IF NOT EXISTS kbf_ai AFTER INSERT ON kb_facts BEGIN
+    INSERT INTO kb_facts_fts(rowid, btext) VALUES (new.id, new.btext);
+END;
+CREATE TRIGGER IF NOT EXISTS kbf_ad AFTER DELETE ON kb_facts BEGIN
+    DELETE FROM kb_facts_fts WHERE rowid = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS kbf_au AFTER UPDATE ON kb_facts BEGIN
+    DELETE FROM kb_facts_fts WHERE rowid = old.id;
+    INSERT INTO kb_facts_fts(rowid, btext) VALUES (new.id, new.btext);
+END;
+""")
+    except Exception as e:
+        print("kb_facts FTS init skipped:", e)
+
+
+def _check_kb_facts_fts_consistency(conn):
+    try:
+        n_f = conn.execute("SELECT COUNT(*) AS c FROM kb_facts").fetchone()["c"]
+        n_fts = conn.execute("SELECT COUNT(*) AS c FROM kb_facts_fts").fetchone()["c"]
+        if n_f != n_fts:
+            conn.execute("DELETE FROM kb_facts_fts")
+            rows = conn.execute("SELECT id, btext FROM kb_facts WHERE btext IS NOT NULL").fetchall()
+            conn.executemany(
+                "INSERT OR REPLACE INTO kb_facts_fts(rowid, btext) VALUES(?,?)",
+                [(r["id"], r["btext"]) for r in rows])
+            conn.commit()
+    except Exception as e:
+        print("kb_facts FTS consistency skipped:", e)
+
+
+def sync_path_moved(old_path, new_path):
+    """文件或目录重命名/移动/撤销后，原子同步收藏、标签、知识库专题与知识卡关联路径。
+    同时清理旧路径的 doc_content_* 索引（新路径由后续扫描/索引重建）。"""
+    if not old_path or not new_path:
+        return
+    old_abs = os.path.abspath(old_path)
+    new_abs = os.path.abspath(new_path)
+    if os.path.normcase(old_abs) == os.path.normcase(new_abs) and old_abs == new_abs:
+        return
+    is_dir = os.path.isdir(new_abs)
+    conn = get_conn()
+    try:
+        if is_dir:
+            from backend import fileindex as _fi
+            prefix = _fi.like_dir_prefix(old_abs)
+            old_base = old_abs.rstrip("\\/") + os.sep
+            new_base = new_abs.rstrip("\\/") + os.sep
+            plen = len(old_base)
+            # 1. favorites
+            for r in conn.execute(
+                    "SELECT path, note, created_at FROM favorites WHERE path LIKE ? ESCAPE '\\'",
+                    (prefix,)).fetchall():
+                np_ = new_base + r["path"][plen:]
+                conn.execute("INSERT OR IGNORE INTO favorites(path,note,created_at) VALUES(?,?,?)",
+                             (np_, r["note"], r["created_at"]))
+            conn.execute("DELETE FROM favorites WHERE path LIKE ? ESCAPE '\\'", (prefix,))
+            # 2. file_tags
+            for r in conn.execute(
+                    "SELECT path, tag_id FROM file_tags WHERE path LIKE ? ESCAPE '\\'",
+                    (prefix,)).fetchall():
+                np_ = new_base + r["path"][plen:]
+                conn.execute("INSERT OR IGNORE INTO file_tags(path, tag_id) VALUES(?,?)",
+                             (np_, r["tag_id"]))
+            conn.execute("DELETE FROM file_tags WHERE path LIKE ? ESCAPE '\\'", (prefix,))
+            # 3. kb_collection_files
+            for r in conn.execute(
+                    "SELECT collection_id, path, added_at FROM kb_collection_files "
+                    "WHERE path LIKE ? ESCAPE '\\'", (prefix,)).fetchall():
+                np_ = new_base + r["path"][plen:]
+                conn.execute(
+                    "INSERT OR IGNORE INTO kb_collection_files(collection_id,path,added_at) "
+                    "VALUES(?,?,?)", (r["collection_id"], np_, r["added_at"]))
+            conn.execute("DELETE FROM kb_collection_files WHERE path LIKE ? ESCAPE '\\'", (prefix,))
+            # 4. kb_facts / kb_shadow / kb_links
+            for r in conn.execute(
+                    "SELECT id, src_path FROM kb_facts WHERE src_path LIKE ? ESCAPE '\\'",
+                    (prefix,)).fetchall():
+                conn.execute("UPDATE kb_facts SET src_path=? WHERE id=?",
+                             (new_base + r["src_path"][plen:], r["id"]))
+            for r in conn.execute(
+                    "SELECT id, src_path FROM kb_shadow WHERE src_path LIKE ? ESCAPE '\\'",
+                    (prefix,)).fetchall():
+                conn.execute("UPDATE kb_shadow SET src_path=? WHERE id=?",
+                             (new_base + r["src_path"][plen:], r["id"]))
+            for r in conn.execute(
+                    "SELECT id, src_path FROM kb_links WHERE src_path LIKE ? ESCAPE '\\'",
+                    (prefix,)).fetchall():
+                conn.execute("UPDATE kb_links SET src_path=? WHERE id=?",
+                             (new_base + r["src_path"][plen:], r["id"]))
+            for r in conn.execute(
+                    "SELECT id, dst_path FROM kb_links WHERE dst_path LIKE ? ESCAPE '\\'",
+                    (prefix,)).fetchall():
+                conn.execute("UPDATE kb_links SET dst_path=? WHERE id=?",
+                             (new_base + r["dst_path"][plen:], r["id"]))
+        else:
+            # 1. favorites
+            fav = conn.execute("SELECT note, created_at FROM favorites WHERE path=?",
+                               (old_abs,)).fetchone()
+            if fav:
+                conn.execute("INSERT OR IGNORE INTO favorites(path,note,created_at) VALUES(?,?,?)",
+                             (new_abs, fav["note"], fav["created_at"]))
+                conn.execute("DELETE FROM favorites WHERE path=?", (old_abs,))
+            # 2. file_tags
+            conn.execute(
+                "INSERT OR IGNORE INTO file_tags(path, tag_id) "
+                "SELECT ?, tag_id FROM file_tags WHERE path=?", (new_abs, old_abs))
+            conn.execute("DELETE FROM file_tags WHERE path=?", (old_abs,))
+            # 3. kb_collection_files
+            conn.execute(
+                "INSERT OR IGNORE INTO kb_collection_files(collection_id, path, added_at) "
+                "SELECT collection_id, ?, added_at FROM kb_collection_files WHERE path=?",
+                (new_abs, old_abs))
+            conn.execute("DELETE FROM kb_collection_files WHERE path=?", (old_abs,))
+            # 4. kb_facts / kb_shadow / kb_links
+            conn.execute("UPDATE kb_facts SET src_path=? WHERE src_path=?", (new_abs, old_abs))
+            conn.execute("UPDATE kb_shadow SET src_path=? WHERE src_path=?", (new_abs, old_abs))
+            conn.execute("UPDATE kb_links SET src_path=? WHERE src_path=?", (new_abs, old_abs))
+            conn.execute("UPDATE kb_links SET dst_path=? WHERE dst_path=?", (new_abs, old_abs))
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    try:
+        from backend import contentindex
+        if is_dir:
+            contentindex.remove_under(old_abs)
+        else:
+            contentindex.remove_path(old_abs)
+    except Exception:
+        pass
+
+
+def sync_path_removed(path):
+    """文件被彻底删除或送入回收站后，同步清理 doc_content_* 与知识库悬空链接/专题条目。"""
+    if not path:
+        return
+    ap = os.path.abspath(path)
+    conn = get_conn()
+    try:
+        conn.execute("DELETE FROM kb_collection_files WHERE path=?", (ap,))
+        conn.execute("DELETE FROM kb_links WHERE src_path=?", (ap,))
+        conn.execute("UPDATE kb_links SET dst_path='' WHERE dst_path=?", (ap,))
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    try:
+        from backend import contentindex
+        contentindex.remove_path(ap)
+    except Exception:
+        pass
+
+
+def sync_dir_removed(dir_path):
+    """目录被删除或移走时，同步清理 doc_content_* 与知识库链接/专题条目。"""
+    if not dir_path:
+        return
+    try:
+        from backend import fileindex as _fi
+        prefix = _fi.like_dir_prefix(dir_path)
+    except Exception:
+        return
+    conn = get_conn()
+    try:
+        conn.execute("DELETE FROM kb_collection_files WHERE path LIKE ? ESCAPE '\\'", (prefix,))
+        conn.execute("DELETE FROM kb_links WHERE src_path LIKE ? ESCAPE '\\'", (prefix,))
+        conn.execute("UPDATE kb_links SET dst_path='' WHERE dst_path LIKE ? ESCAPE '\\'", (prefix,))
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    try:
+        from backend import contentindex
+        contentindex.remove_under(dir_path)
+    except Exception:
+        pass
 
 
 def img_rows_by_paths(paths):
@@ -1322,7 +1709,7 @@ def backup_db(only_if_changed=False):
         src.backup(target)  # 在线备份：含 WAL 未 checkpoint 的内容，页级一致快照
     except Exception:
         target.close()
-        src.close()
+        _close_direct(src)
         try:
             os.remove(tmp)
         except OSError:
@@ -1333,10 +1720,7 @@ def backup_db(only_if_changed=False):
             target.close()
         except Exception:
             pass
-        try:
-            src.close()
-        except Exception:
-            pass
+        _close_direct(src)
     os.replace(tmp, dst)
     try:
         with open(_backup_sig_file(), "w", encoding="utf-8") as f:
@@ -1428,9 +1812,7 @@ def vacuum(on_done=None):
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.commit()
         finally:
-            conn.close()
-            with _live_lock:
-                _live_conns.pop(conn, None)
+            _close_direct(conn)
             _resume_mmap(suspended)
         # 结构已重写，作废"未变更跳过"标记，让下次退出备份必定执行
         try:
@@ -1508,7 +1890,7 @@ def restore_backup(backup_path):
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.commit()
         finally:
-            conn.close()
+            _close_direct(conn)
         import time as _t
         safety = DB_PATH + ".pre-restore"
         shutil.copy2(DB_PATH, safety)
@@ -1519,7 +1901,7 @@ def restore_backup(backup_path):
                 try:
                     src.backup(dst, pages=-1)
                 finally:
-                    dst.close()
+                    _close_direct(dst)
             finally:
                 src.close()
         except (sqlite3.Error, OSError) as e:
@@ -1532,6 +1914,7 @@ def restore_backup(backup_path):
                     "error": f"恢复失败，已回滚（安全副本：{os.path.basename(safety)}）：{e}"}
         vec_index.invalidate()
         img_vec_index.invalidate()
+        fact_vec_index.invalidate()
         close_all_conns()  # 覆盖了库内容，缓存连接必须失效（配合 need_restart）
     return {"ok": True, "need_restart": True, "safety_copy": safety}
 
@@ -1558,10 +1941,30 @@ def search_chunks_by_ids(ids):
     try:
         marks = ",".join("?" * len(ids))
         rows = conn.execute(
-            f"SELECT c.id, c.seq, c.text, f.path AS file_path "
+            f"SELECT c.id, c.file_id, c.seq, c.text, f.path AS file_path "
             f"FROM chunks c JOIN kb_files f ON f.id=c.file_id "
             f"WHERE c.id IN ({marks})", list(ids)).fetchall()
         return {r["id"]: dict(r) for r in rows}
+    finally:
+        conn.close()
+
+
+def neighbor_chunks(file_id, seqs):
+    """按 file_id 与目标 seq 列表取相邻文本块（补齐上下文断句）。"""
+    if not file_id or not seqs:
+        return []
+    clean = sorted({int(s) for s in seqs if int(s) >= 0})
+    if not clean:
+        return []
+    conn = get_conn()
+    try:
+        marks = ",".join("?" * len(clean))
+        rows = conn.execute(
+            f"SELECT c.id, c.file_id, c.seq, c.text, f.path AS file_path "
+            f"FROM chunks c JOIN kb_files f ON f.id=c.file_id "
+            f"WHERE c.file_id=? AND c.seq IN ({marks}) ORDER BY c.seq",
+            [int(file_id), *clean]).fetchall()
+        return [dict(r) for r in rows]
     finally:
         conn.close()
 

@@ -136,31 +136,35 @@ def backfill_async():
                 conn = db.get_conn()
                 try:
                     rows = conn.execute(
-                        "SELECT id, name, path, ext, pinyin, photo_time FROM file_index "
+                        "SELECT id, name, path, ext, pinyin, pinyin_ini, photo_time FROM file_index "
                         "WHERE pinyin IS NULL OR photo_time IS NULL LIMIT 500").fetchall()
                     if not rows:
                         return
                     for r in rows:
-                        if r["pinyin"] is None:
-                            full, ini = _pinyin_pair(r["name"] or "")
-                            conn.execute(
-                                "UPDATE file_index SET pinyin=?, pinyin_ini=? WHERE id=?",
-                                (full, ini, r["id"]))
-                        if r["photo_time"] is None:
+                        new_full = r["pinyin"]
+                        new_ini = r["pinyin_ini"]
+                        if new_full is None:
+                            new_full, new_ini = _pinyin_pair(r["name"] or "")
+                        new_pt = r["photo_time"]
+                        if new_pt is None:
                             if r["ext"] in IMAGE_EXTS:
-                                pt = _photo_time_of(r["path"]) or 0
+                                new_pt = _photo_time_of(r["path"]) or 0
                             else:
-                                pt = 0  # 非图片：标记已处理
-                            conn.execute(
-                                "UPDATE file_index SET photo_time=? WHERE id=?",
-                                (pt, r["id"]))
-                        conn.commit()
+                                new_pt = 0  # 非图片：标记已处理
+                        conn.execute(
+                            "UPDATE file_index SET pinyin=?, pinyin_ini=?, photo_time=? WHERE id=?",
+                            (new_full, new_ini, new_pt, r["id"]))
+                    conn.commit()
                 finally:
                     conn.close()
         except Exception as e:
             print("[backfill] pinyin/exif failed:", e)
         finally:
             _backfilling = False
+            try:
+                _backfill_lock.release()
+            except RuntimeError:
+                pass
 
     threading.Thread(target=_run, daemon=True, name="fb-backfill-meta").start()
 
@@ -350,11 +354,14 @@ def list_roots(only_enabled=True):
         if only_enabled:
             sql += " WHERE enabled=1"
         rows = conn.execute(sql + " ORDER BY id").fetchall()
+        counts = {
+            r["root_id"]: r["c"]
+            for r in conn.execute("SELECT root_id, COUNT(*) c FROM file_index GROUP BY root_id")
+        }
         result = []
         for r in rows:
             d = dict(r)
-            d["n_files"] = conn.execute(
-                "SELECT COUNT(*) c FROM file_index WHERE root_id=?", (r["id"],)).fetchone()["c"]
+            d["n_files"] = counts.get(r["id"], 0)
             result.append(d)
         return result
     finally:
@@ -525,6 +532,42 @@ def upsert_file(path):
     return cat
 
 
+def upsert_files_batch(items):
+    """批量写入扫描到的文件元数据（供 watcher.move_dir 使用，避免每文件一次事务 commit）。"""
+    if not items:
+        return 0
+    env = _get_env()
+    rows = []
+    for fi in items:
+        p = os.path.abspath(fi["path"])
+        if is_temp_file(p) or _under_skip_dir(p):
+            continue
+        ext = (fi.get("ext") or os.path.splitext(p)[1].lstrip(".")).lower()
+        name = fi.get("name") or os.path.basename(p)
+        cat = _classify({"ext": ext}, env["rules"])
+        rid = _root_id_of(p, env["roots"])
+        full, ini = _pinyin_pair(name)
+        pt = _photo_time_of(p) if ext in IMAGE_EXTS else 0
+        rows.append((rid, p, name, ext, cat, int(fi.get("size") or 0),
+                     float(fi.get("mtime") or 0.0), full or "", ini or "", pt or 0))
+    if not rows:
+        return 0
+    conn = db.get_conn()
+    try:
+        conn.executemany(
+            "INSERT INTO file_index(root_id,path,name,ext,category,size,mtime,"
+            "pinyin,pinyin_ini,photo_time) VALUES(?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(path) DO UPDATE SET root_id=excluded.root_id, name=excluded.name, "
+            "ext=excluded.ext, category=excluded.category, size=excluded.size, "
+            "mtime=excluded.mtime, pinyin=excluded.pinyin, pinyin_ini=excluded.pinyin_ini, "
+            "photo_time=excluded.photo_time",
+            rows)
+        conn.commit()
+    finally:
+        conn.close()
+    return len(rows)
+
+
 def remove_file(path):
     conn = db.get_conn()
     try:
@@ -605,42 +648,37 @@ def full_scan(progress_cb=None, stop_event=None):
         _purge_seen(seen_del)
         seen_del.clear()
 
-    for r in roots:
-        if _cancelled():
-            raise ScanCancelled()
-        if progress_cb:
-            progress_cb("scan", 0, 0, f"扫描 {r['label'] or r['path']}")
-        for fi in scanner.iter_scan_folder(r["path"], max_files=1_000_000):
-            if _cancelled():
-                _flush()  # 已攒的批写干净再停，不留半批
-                raise ScanCancelled()
-            if is_temp_file(fi["path"]):
-                continue
-            stats["total"] += 1
-            cat = _classify(fi, rules)
+    def _process_chunk(chunk_items):
+        if not chunk_items:
+            return
+        marks = ",".join("?" * len(chunk_items))
+        paths = [fi["path"] for fi, _ in chunk_items]
+        conn = db.get_conn()
+        try:
+            old_map = {
+                r["path"]: r
+                for r in conn.execute(
+                    f"SELECT path, size, mtime, category FROM scan_old WHERE path IN ({marks})",
+                    paths).fetchall()
+            }
+        finally:
+            conn.close()
+        for fi, cat in chunk_items:
+            old = old_map.get(fi["path"])
             changed = True
-            old = None
-            try:
-                conn = db.get_conn()
-                old = conn.execute(
-                    "SELECT size, mtime, category FROM scan_old WHERE path=?",
-                    (fi["path"],)).fetchone()
-            finally:
-                conn.close()
             if old is not None:
                 seen_del.append((fi["path"],))
                 try:
                     same = (abs((old["mtime"] or 0) - fi["mtime"]) < 1
                             and old["size"] == fi["size"] and old["category"] == cat)
                 except (TypeError, ValueError):
-                    same = False  # 脏数据：按已变更处理，重写该行自愈
+                    same = False
                 if same:
                     changed = False
-                if len(seen_del) >= 2000:  # 未变更文件居多，独立批量清理防积压
+                if len(seen_del) >= 2000:
                     _purge_seen(seen_del)
                     seen_del.clear()
             if changed:
-                # 拼音在确认变更后才算（未变更文件居多，省掉每文件两轮 pypinyin）
                 full, ini = _pinyin_pair(fi["name"])
                 batch.append((_root_id_of(fi["path"], root_map), fi["path"],
                               fi["name"], fi["ext"], cat, fi["size"], fi["mtime"],
@@ -653,6 +691,28 @@ def full_scan(progress_cb=None, stop_event=None):
                     _flush()
                     _purge_seen(seen_del)
                     seen_del.clear()
+
+    pending_check = []
+    for r in roots:
+        if _cancelled():
+            raise ScanCancelled()
+        if progress_cb:
+            progress_cb("scan", 0, 0, f"扫描 {r['label'] or r['path']}")
+        for fi in scanner.iter_scan_folder(r["path"], max_files=1_000_000):
+            if _cancelled():
+                _process_chunk(pending_check)
+                pending_check.clear()
+                _flush()  # 已攒的批写干净再停，不留半批
+                raise ScanCancelled()
+            if is_temp_file(fi["path"]):
+                continue
+            stats["total"] += 1
+            pending_check.append((fi, _classify(fi, rules)))
+            if len(pending_check) >= 500:
+                _process_chunk(pending_check)
+                pending_check.clear()
+    _process_chunk(pending_check)
+    pending_check.clear()
 
     _flush()
     _purge_seen(seen_del)
@@ -686,6 +746,8 @@ def full_scan(progress_cb=None, stop_event=None):
             conn.executemany("DELETE FROM scan_old WHERE path=?",
                              [(r["path"],) for r in rows])
             conn.commit()
+            for r in rows:
+                db.sync_path_removed(r["path"])
             dead += len(rows)
             if progress_cb:
                 progress_cb("clean", dead, dead_total, "")

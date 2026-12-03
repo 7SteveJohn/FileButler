@@ -65,6 +65,7 @@ def _handle_sendto_args():
 def _ensure_sendto_shortcut():
     """在 SendTo 目录创建快捷方式，实现资源管理器右键「发送到 FileButler」。"""
     try:
+        import shutil as _shutil
         import subprocess
         sendto = os.path.join(os.environ.get("APPDATA", ""),
                               "Microsoft", "Windows", "SendTo")
@@ -75,14 +76,17 @@ def _ensure_sendto_shortcut():
         lnk = os.path.join(sendto, "FileButler.lnk")
         if os.path.exists(lnk):
             return  # 已安装
+        shell = _shutil.which("pwsh") or "powershell"
         ps = ("$ws = New-Object -ComObject WScript.Shell;"
-              "$s = $ws.CreateShortcut('" + lnk + "');"
-              f"$s.TargetPath = '{exe}';"
-              f"$s.WorkingDirectory = '{os.path.dirname(exe)}';"
-              "$s.Description = '发送到 FileButler 本地文件管家';"
+              "$s = $ws.CreateShortcut($env:FB_LNK);"
+              "$s.TargetPath = $env:FB_EXE;"
+              "$s.WorkingDirectory = $env:FB_WD;"
+              "$s.Description = 'FileButler';"
               "$s.Save()")
-        subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                       creationflags=0x08000000, timeout=20, check=False)
+        env = os.environ.copy()
+        env.update({"FB_LNK": lnk, "FB_EXE": exe, "FB_WD": os.path.dirname(exe)})
+        subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", ps],
+                       env=env, creationflags=0x08000000, timeout=20, check=False)
     except Exception:
         pass
 
@@ -131,21 +135,21 @@ def _start_single_server(window, api):
     if _single_sock is None:
         return
     def loop():
-        while True:
+        while not _exiting.is_set():
             try:
                 c, _ = _single_sock.accept()
+            except OSError:
+                break
             except Exception:
                 continue
             try:
                 data = b''
                 c.settimeout(3)
-                while True:
+                while len(data) < 262144:
                     chunk = c.recv(4096)
                     if not chunk:
                         break
                     data += chunk
-                    if b'\n' in chunk:
-                        break
                 c.close()
             except Exception:
                 try: c.close()
@@ -331,11 +335,17 @@ def main():
             WS_THICKFRAME = 0x00040000
             WS_MINIMIZEBOX = 0x00020000
             WS_MAXIMIZEBOX = 0x00010000
-            if hasattr(user32, "SetWindowLongPtrW"):
+            if hasattr(user32, "GetWindowLongPtrW"):
+                get_long = user32.GetWindowLongPtrW
                 set_long = user32.SetWindowLongPtrW
+                get_long.restype = ctypes.c_ssize_t
+                get_long.argtypes = [ctypes.c_ssize_t, ctypes.c_int]
+                set_long.restype = ctypes.c_ssize_t
+                set_long.argtypes = [ctypes.c_ssize_t, ctypes.c_int, ctypes.c_ssize_t]
             else:
+                get_long = user32.GetWindowLongW
                 set_long = user32.SetWindowLongW
-            style = set_long(hwnd, GWL_STYLE, 0)
+            style = get_long(hwnd, GWL_STYLE)
             set_long(hwnd, GWL_STYLE, style | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
             SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_FRAMECHANGED = 0x1, 0x2, 0x4, 0x20
             user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0,

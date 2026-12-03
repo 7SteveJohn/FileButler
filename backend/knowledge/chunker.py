@@ -15,6 +15,8 @@ def chunk_text(text, target=800, overlap=120, title=""):
     buf = ""
     loc = ""      # 页码或工作表标记（[第N页] / [工作表 X]）
     sec = ""      # 章节标题（# 标题）
+    sheet_hdr = ""  # 当前 Excel 工作表的首行表头（续接块自动前置，防后续块只剩裸数字）
+    sheet_chunks = 0
 
     def cur_heading():
         if loc and sec:
@@ -22,9 +24,15 @@ def chunk_text(text, target=800, overlap=120, title=""):
         return loc or sec
 
     def flush():
-        nonlocal buf
+        nonlocal buf, sheet_chunks
         if buf:
-            raw.append((buf, cur_heading()))
+            content = buf
+            if loc.startswith("[工作表 ") and sheet_hdr and sheet_chunks > 0:
+                if not content.startswith("表头：") and not content.startswith(sheet_hdr):
+                    content = f"表头：{sheet_hdr}\n{content}"
+            raw.append((content, cur_heading()))
+            if loc.startswith("[工作表 "):
+                sheet_chunks += 1
             buf = ""
 
     for p in paras:
@@ -32,16 +40,22 @@ def chunk_text(text, target=800, overlap=120, title=""):
             flush()
             loc = p.strip()
             sec = ""
+            sheet_hdr = ""
+            sheet_chunks = 0
             continue
         if p.startswith("#"):
             flush()
             sec = p.lstrip("#").strip()
             continue
+        if loc.startswith("[工作表 ") and not sheet_hdr and " | " in p:
+            sheet_hdr = p[:300]
         # 超长段落硬切
         while len(p) > target * 2:
             if buf:
                 flush()
             raw.append((p[:target * 2], cur_heading()))
+            if loc.startswith("[工作表 "):
+                sheet_chunks += 1
             p = p[target * 2:]
         if len(buf) + len(p) + 1 <= target:
             buf = (buf + "\n" + p) if buf else p
@@ -51,6 +65,8 @@ def chunk_text(text, target=800, overlap=120, title=""):
             buf = (raw[-1][0][-overlap:] + "\n" + p) if raw and overlap else p
             if len(buf) > target * 2:
                 raw.append((buf[:target * 2], cur_heading()))
+                if loc.startswith("[工作表 "):
+                    sheet_chunks += 1
                 buf = buf[target * 2:]
     flush()
 

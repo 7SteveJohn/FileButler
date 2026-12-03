@@ -14,6 +14,46 @@ const { t } = useI18n()
 
 // ---------- 状态 ----------
 const tab = ref('organize')
+
+const navGroups = computed(() => [
+  {
+    title: t('org.grpOrganize'),
+    items: [
+      { key: 'organize', label: t('org.tabOrganize') },
+    ],
+  },
+  {
+    title: t('org.grpCleanup'),
+    items: [
+      { key: 'dedupe', label: t('org.tabDedupe') },
+      { key: 'similar', label: t('org.tabSimilar') },
+      { key: 'bigfiles', label: t('org.tabBig') },
+      { key: 'conflicts', label: t('org.tabConflicts') },
+      { key: 'emptydirs', label: t('org.tabEmpty') },
+    ],
+  },
+  {
+    title: t('org.grpSafety'),
+    items: [
+      { key: 'quarantine', label: t('org.tabQuarantine'), badge: quarantine.value?.items?.length || 0 },
+      { key: 'history', label: t('org.tabHistory'), badge: history.value?.length || 0 },
+    ],
+  },
+])
+
+const activeTabLabel = computed(() => {
+  for (const g of navGroups.value) {
+    const f = g.items.find((x) => x.key === tab.value)
+    if (f) return f.label
+  }
+  return t('org.tabOrganize')
+})
+
+const orgStep = computed(() => {
+  if (planData.value) return 3
+  if (scanInfo.value) return 2
+  return 1
+})
 const rootPath = ref('')
 const scanning = ref(false)
 const scanInfo = ref(null)          // {root, files, ambiguous}
@@ -596,14 +636,39 @@ onActivated(() => {
 </script>
 
 <template>
-  <div class="fb-page">
-    <n-tabs v-model:value="tab" type="line">
-      <!-- ================= 整理 ================= -->
-      <n-tab-pane name="organize" :tab="t('org.tabOrganize')">
-        <n-card>
-          <n-space vertical size="large">
-            <n-space align="center">
-              <n-input v-model:value="rootPath" :placeholder="t('org.pickPh')" style="width:480px" readonly>
+  <div class="fb-page fb-org-page">
+    <div class="fb-org-shell">
+      <!-- 左侧分组导航（取代原来挤成一排的 8 个横排 Tab） -->
+      <aside class="fb-org-nav">
+        <div v-for="grp in navGroups" :key="grp.title" class="fb-org-nav-group">
+          <div class="fb-org-nav-title">{{ grp.title }}</div>
+          <button v-for="it in grp.items" :key="it.key" type="button"
+            class="fb-org-nav-item" :class="{ active: tab === it.key }"
+            @click="tab = it.key">
+            <span class="fb-org-nav-label">{{ it.label }}</span>
+            <span v-if="it.badge" class="fb-org-nav-badge mono">{{ it.badge }}</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- 右侧工作区：固定标题栏 + 单一流畅滚动体（彻底消灭双滚动条） -->
+      <section class="fb-org-main">
+        <div class="fb-org-hd">
+          <span class="fb-org-hd-title">{{ activeTabLabel }}</span>
+          <div v-if="tab === 'organize'" class="fb-org-steps">
+            <span class="fb-org-step" :class="{ active: orgStep >= 1 }">1. {{ t('org.stepScan') }}</span>
+            <span class="fb-org-step-sep">→</span>
+            <span class="fb-org-step" :class="{ active: orgStep >= 2 }">2. {{ t('org.stepPlan') }}</span>
+            <span class="fb-org-step-sep">→</span>
+            <span class="fb-org-step" :class="{ active: orgStep >= 3 }">3. {{ t('org.stepRun') }}</span>
+          </div>
+        </div>
+
+        <div class="fb-org-body">
+          <!-- ================= 智能整理 ================= -->
+          <div v-if="tab === 'organize'" class="fb-org-stack">
+            <div class="fb-org-row">
+              <n-input v-model:value="rootPath" :placeholder="t('org.pickPh')" style="flex:1;max-width:520px;min-width:220px" readonly>
                 <template #suffix>
                   <n-button size="tiny" @click="pickFolder">{{ t('org.browse') }}</n-button>
                 </template>
@@ -612,24 +677,26 @@ onActivated(() => {
               <n-button v-if="scanInfo && ambiguousFiles.length > 0" :loading="aiRunning" type="warning" ghost @click="runAiClassify">
                 {{ t('org.aiClassify', { n: ambiguousFiles.length }) }}
               </n-button>
-            </n-space>
+            </div>
 
             <n-progress v-if="aiRunning && aiProgress" :percentage="Math.round(aiProgress.i / aiProgress.n * 100)" processing>
               <span class="mono">{{ t('org.aiProgress', { i: aiProgress.i, n: aiProgress.n, name: aiProgress.name }) }}</span>
             </n-progress>
 
-            <template v-if="scanInfo">
-              <n-space align="center">
-                <n-text>{{ t('org.filesN', { n: scanInfo.files.length }) }}</n-text>
-                <n-tag v-if="scanInfo.ambiguous" type="warning">{{ t('org.ambiguous', { n: scanInfo.ambiguous }) }}</n-tag>
-              </n-space>
+            <n-empty v-if="!scanInfo && !scanning" :description="t('org.pickPh')" style="padding:56px 0" />
 
-              <n-data-table :columns="scanColumns" :data="previewFiles" :max-height="300" size="small"
+            <template v-if="scanInfo">
+              <div class="fb-org-row">
+                <n-text>{{ t('org.filesN', { n: scanInfo.files.length }) }}</n-text>
+                <n-tag v-if="scanInfo.ambiguous" size="small" type="warning" :bordered="false">{{ t('org.ambiguous', { n: scanInfo.ambiguous }) }}</n-tag>
+              </div>
+
+              <n-data-table :columns="scanColumns" :data="previewFiles" :max-height="320" size="small"
                 :row-key="(r) => r.path" virtual-scroll />
 
-              <n-space align="center" item-style="display:flex;align-items:center;gap:6px">
-                <n-text>{{ t('org.toDir') }}</n-text>
-                <n-input v-model:value="targetRoot" style="width:400px" class="mono">
+              <div class="fb-org-row">
+                <n-text style="flex-shrink:0">{{ t('org.toDir') }}</n-text>
+                <n-input v-model:value="targetRoot" style="flex:1;max-width:440px;min-width:200px" class="mono">
                   <template #suffix>
                     <n-button size="tiny" @click="pickFolderThenKeep">{{ t('org.browse') }}</n-button>
                   </template>
@@ -637,10 +704,8 @@ onActivated(() => {
                 <n-select v-if="templates.length" :options="templates.map(tp => ({ label: t('org.tplPrefix') + tp.name, value: tp.id }))"
                   :placeholder="t('org.tplPh')" size="small" style="width:170px" @update:value="(id) => applyTemplate(templates.find(t => t.id === id))" />
                 <n-button size="small" @click="showSaveTpl = true">{{ t('org.saveTpl') }}</n-button>
-              </n-space>
-              <n-space>
                 <n-button type="primary" :loading="executing" @click="buildPlan">{{ t('org.buildPlan') }}</n-button>
-              </n-space>
+              </div>
             </template>
 
             <template v-if="planData">
@@ -652,34 +717,30 @@ onActivated(() => {
                 </n-space>
               </n-alert>
               <n-data-table v-model:checked-row-keys="checkedKeys" :columns="planColumns" :data="planRows"
-                :max-height="320" size="small" :row-key="(r) => r.src" virtual-scroll />
-              <n-space>
+                :max-height="360" size="small" :row-key="(r) => r.src" virtual-scroll />
+              <div class="fb-org-row">
                 <n-button type="error" :loading="executing" :disabled="checkedKeys.length === 0" @click="execute">
                   {{ t('org.confirmRun', { n: checkedKeys.length }) }}
                 </n-button>
                 <n-text depth="3">{{ t('org.undoHint') }}</n-text>
-              </n-space>
+              </div>
             </template>
-          </n-space>
-        </n-card>
-      </n-tab-pane>
+          </div>
 
-      <!-- ================= 重复 ================= -->
-      <n-tab-pane name="dedupe" :tab="t('org.tabDedupe')">
-        <n-card>
-          <n-space vertical size="large">
-            <n-space>
+          <!-- ================= 重复检测 ================= -->
+          <div v-else-if="tab === 'dedupe'" class="fb-org-stack">
+            <div class="fb-org-row">
               <n-button type="primary" :loading="dedupeRunning" :disabled="!scanInfo" @click="runDedupe">
                 {{ t('org.detect') }}
               </n-button>
               <n-text v-if="!scanInfo" depth="3">{{ t('org.needScanFirst') }}</n-text>
-            </n-space>
+            </div>
             <template v-if="dedupe">
               <n-alert v-if="dedupe.groups.length" type="warning" :bordered="false">
                 {{ t('org.dupFound', { n: dedupe.groups.length, size: fmtSize(dedupe.total_waste) }) }}
                 {{ t('org.dupHint') }}
               </n-alert>
-              <n-space v-if="dedupe.groups.length">
+              <div v-if="dedupe.groups.length" class="fb-org-row">
                 <n-button size="small" @click="selectedDupGroups = dedupe.groups.map(g => g.hash)">{{ t('org.selectAll') }}</n-button>
                 <n-button size="small" @click="selectedDupGroups = []">{{ t('org.clearAll') }}</n-button>
                 <n-select v-model:value="keepRule" :options="keepRuleOptions" size="small" style="width:150px" />
@@ -687,34 +748,30 @@ onActivated(() => {
                   :disabled="!selectedDupGroups.length" @click="cleanupDuplicates">
                   {{ t('org.moveToClean', { n: selectedDupGroups.length }) }}
                 </n-button>
-              </n-space>
+              </div>
               <n-data-table :columns="dedupeColumnsWithSelection"
                 :data="dedupe.groups" size="small" :row-key="(r) => r.hash"
                 :checked-row-keys="selectedDupGroups"
                 @update:checked-row-keys="(keys) => (selectedDupGroups = keys)" />
             </template>
-            <n-empty v-else-if="!dedupeRunning" :description="t('org.notDetected')" />
-          </n-space>
-        </n-card>
-      </n-tab-pane>
+            <n-empty v-else-if="!dedupeRunning" :description="t('org.notDetected')" style="padding:48px 0" />
+          </div>
 
-      <!-- ================= 相似图片 ================= -->
-      <n-tab-pane name="similar" :tab="t('org.tabSimilar')">
-        <n-card>
-          <n-space vertical size="large">
-            <n-space>
+          <!-- ================= 相似图片 ================= -->
+          <div v-else-if="tab === 'similar'" class="fb-org-stack">
+            <div class="fb-org-row">
               <n-button type="primary" :loading="similarRunning" :disabled="!scanInfo" @click="runSimilar">
                 {{ t('org.detectSim') }}
               </n-button>
               <n-text v-if="!scanInfo" depth="3">{{ t('org.needScanFirst') }}</n-text>
               <n-text v-else depth="3">{{ t('org.simHint') }}</n-text>
-            </n-space>
+            </div>
             <template v-if="similar">
               <n-alert v-if="similar.groups.length" type="warning" :bordered="false">
                 {{ t('org.simFound', { n: similar.groups.length, size: fmtSize(similar.total_waste) }) }}
                 {{ t('org.simHint2') }}
               </n-alert>
-              <n-space v-if="similar.groups.length">
+              <div v-if="similar.groups.length" class="fb-org-row">
                 <n-button size="small" @click="selectedSimGroups = similar.groups.map(g => g.hash)">{{ t('org.selectAll') }}</n-button>
                 <n-button size="small" @click="selectedSimGroups = []">{{ t('org.clearAll') }}</n-button>
                 <n-select v-model:value="keepRule" :options="keepRuleOptions" size="small" style="width:150px" />
@@ -722,49 +779,42 @@ onActivated(() => {
                   :disabled="!selectedSimGroups.length" @click="cleanupSimilar">
                   {{ t('org.moveToClean', { n: selectedSimGroups.length }) }}
                 </n-button>
-              </n-space>
+              </div>
               <n-data-table :columns="simColumnsWithSelection"
                 :data="similar.groups" size="small" :row-key="(r) => r.hash"
                 :checked-row-keys="selectedSimGroups"
                 @update:checked-row-keys="(keys) => (selectedSimGroups = keys)" />
             </template>
-            <n-empty v-else-if="!similarRunning" :description="t('org.notDetected')" />
-          </n-space>
-        </n-card>
-      </n-tab-pane>
+            <n-empty v-else-if="!similarRunning" :description="t('org.notDetected')" style="padding:48px 0" />
+          </div>
 
-      <!-- ================= 历史 ================= -->
-      <n-tab-pane name="history" :tab="t('org.tabHistory')">
-        <n-card>
-          <n-list v-if="history.length" bordered>
-            <n-list-item v-for="b in history" :key="b.batch_id">
-              <n-space justify="space-between" align="center" style="width:100%">
-                <n-space align="center">
-                  <n-tag :type="b.undone_n > 0 ? 'default' : 'info'" size="small">
-                    {{ b.undone_n > 0 ? t('org.undone') : t('org.executed') }}
-                  </n-tag>
-                  <n-text>{{ fmtTime(b.ts) }}</n-text>
-                  <n-text depth="3">{{ t('org.opsN', { n: b.n, id: b.batch_id }) }}</n-text>
+          <!-- ================= 操作历史 ================= -->
+          <div v-else-if="tab === 'history'" class="fb-org-stack">
+            <n-list v-if="history.length" bordered>
+              <n-list-item v-for="b in history" :key="b.batch_id">
+                <n-space justify="space-between" align="center" style="width:100%">
+                  <n-space align="center">
+                    <n-tag :type="b.undone_n > 0 ? 'default' : 'info'" size="small">
+                      {{ b.undone_n > 0 ? t('org.undone') : t('org.executed') }}
+                    </n-tag>
+                    <n-text>{{ fmtTime(b.ts) }}</n-text>
+                    <n-text depth="3">{{ t('org.opsN', { n: b.n, id: b.batch_id }) }}</n-text>
+                  </n-space>
+                  <n-space>
+                    <n-button size="small" @click="showOps(b.batch_id)">{{ t('org.viewDetail') }}</n-button>
+                    <n-button v-if="!b.undone_n" size="small" type="warning" ghost @click="undo(b.batch_id)">{{ t('org.undoBatch') }}</n-button>
+                    <n-button v-else size="small" type="info" ghost @click="redo(b.batch_id)">{{ t('org.redoBatch') }}</n-button>
+                  </n-space>
                 </n-space>
-                <n-space>
-                  <n-button size="small" @click="showOps(b.batch_id)">{{ t('org.viewDetail') }}</n-button>
-                  <n-button v-if="!b.undone_n" size="small" type="warning" ghost @click="undo(b.batch_id)">{{ t('org.undoBatch') }}</n-button>
-                  <n-button v-else size="small" type="info" ghost @click="redo(b.batch_id)">{{ t('org.redoBatch') }}</n-button>
-                </n-space>
-              </n-space>
-            </n-list-item>
-          </n-list>
-          <n-empty v-else :description="t('org.noHistory')" />
-        </n-card>
-      </n-tab-pane>
+              </n-list-item>
+            </n-list>
+            <n-empty v-else :description="t('org.noHistory')" style="padding:48px 0" />
+          </div>
 
-      <!-- ================= 待清理区 ================= -->
-      <n-tab-pane name="quarantine"
-        :tab="t('org.tabQuarantine') + (quarantine?.items?.length ? ' (' + quarantine.items.length + ')' : '')">
-        <n-card>
-          <n-space vertical size="large">
+          <!-- ================= 待清理区 ================= -->
+          <div v-else-if="tab === 'quarantine'" class="fb-org-stack">
             <n-text depth="3" style="font-size:12.5px">{{ t('org.quarHint') }}</n-text>
-            <n-space align="center">
+            <div class="fb-org-row">
               <n-button size="small" :loading="quarLoading" @click="loadQuarantine">{{ t('org.quarRefresh') }}</n-button>
               <n-button v-if="quarantine?.dir && quarantine?.items?.length" size="small"
                 @click="api('open_path', quarantine.dir)">{{ t('org.quarOpenDir') }}</n-button>
@@ -785,76 +835,62 @@ onActivated(() => {
                   }) }}
                 </n-text>
               </template>
-            </n-space>
+            </div>
             <n-data-table v-if="quarantine?.items?.length"
               v-model:checked-row-keys="quarChecked"
               :columns="quarColumns" :data="quarantine.items"
-              :max-height="420" size="small" :row-key="(r) => r.name" />
-            <n-empty v-else-if="!quarLoading" :description="t('org.quarEmpty')" />
-          </n-space>
-        </n-card>
-      </n-tab-pane>
+              size="small" :row-key="(r) => r.name" />
+            <n-empty v-else-if="!quarLoading" :description="t('org.quarEmpty')" style="padding:48px 0" />
+          </div>
 
-      <!-- ================= 大文件 ================= -->
-      <n-tab-pane name="bigfiles" :tab="t('org.tabBig')">
-        <n-card>
-          <n-space vertical size="large">
-            <n-space align="center">
+          <!-- ================= 大文件 ================= -->
+          <div v-else-if="tab === 'bigfiles'" class="fb-org-stack">
+            <div class="fb-org-row">
               <n-select v-model:value="bigMinSize" :options="bigSizeOptions" size="small" style="width:130px" />
               <n-button type="primary" :loading="bigRunning" @click="findBigFiles">{{ t('org.findBig') }}</n-button>
               <n-text depth="3" style="font-size:12px">{{ t('org.bigHint') }}</n-text>
-            </n-space>
+            </div>
             <template v-if="bigFiles && bigFiles.length">
-              <n-space align="center">
+              <div class="fb-org-row">
                 <n-text>{{ t('org.canFree', { size: fmtSize(bigWaste) }) }}</n-text>
                 <n-button size="small" @click="bigChecked = bigFiles.map((f) => f.path)">{{ t('org.selectAll') }}</n-button>
                 <n-button size="small" @click="bigChecked = []">{{ t('org.clearAll') }}</n-button>
                 <n-button size="small" type="error" ghost :disabled="!bigChecked.length" @click="trashBigFiles">
                   {{ t('org.trashN', { n: bigChecked.length }) }}
                 </n-button>
-              </n-space>
+              </div>
               <n-data-table v-model:checked-row-keys="bigChecked" :columns="bigColumns"
-                :data="bigFiles" :max-height="420" size="small" :row-key="(r) => r.path" virtual-scroll />
+                :data="bigFiles" size="small" :row-key="(r) => r.path" />
             </template>
-            <n-empty v-else-if="!bigRunning && bigFiles" :description="t('org.noBig')" />
-            <n-empty v-else-if="!bigRunning" :description="t('org.clickFindBig')" />
-          </n-space>
-        </n-card>
-      </n-tab-pane>
+            <n-empty v-else-if="!bigRunning && bigFiles" :description="t('org.noBig')" style="padding:48px 0" />
+            <n-empty v-else-if="!bigRunning" :description="t('org.clickFindBig')" style="padding:48px 0" />
+          </div>
 
-      <!-- ================= 冲突副本 ================= -->
-      <n-tab-pane name="conflicts" :tab="t('org.tabConflicts')">
-        <n-card>
-          <n-space vertical size="large">
-            <n-space align="center">
+          <!-- ================= 冲突副本 ================= -->
+          <div v-else-if="tab === 'conflicts'" class="fb-org-stack">
+            <div class="fb-org-row">
               <n-button type="primary" :loading="conflictsRunning" @click="findConflicts">{{ t('org.detectConflict') }}</n-button>
-              <n-text depth="3" style="font-size:12px">
-                {{ t('org.conflictHint') }}
-              </n-text>
-            </n-space>
+              <n-text depth="3" style="font-size:12px">{{ t('org.conflictHint') }}</n-text>
+            </div>
             <template v-if="conflicts && conflicts.length">
-              <n-space align="center">
+              <div class="fb-org-row">
                 <n-text>{{ t('org.conflictSum', { n: conflicts.length, c: conflictChecked.length }) }}</n-text>
                 <n-button size="small" @click="conflictChecked = conflicts.map((f) => f.path)">{{ t('org.selectAll') }}</n-button>
                 <n-button size="small" @click="conflictChecked = []">{{ t('org.clearAll') }}</n-button>
                 <n-button size="small" type="error" ghost :disabled="!conflictChecked.length" @click="trashConflicts">
                   {{ t('org.trashN', { n: conflictChecked.length }) }}
                 </n-button>
-              </n-space>
+              </div>
               <n-data-table v-model:checked-row-keys="conflictChecked" :columns="conflictColumns"
-                :data="conflicts" :max-height="420" size="small" :row-key="(r) => r.path" virtual-scroll />
+                :data="conflicts" size="small" :row-key="(r) => r.path" />
             </template>
-            <n-empty v-else-if="!conflictsRunning && conflicts" :description="t('org.noConflict')" />
-            <n-empty v-else-if="!conflictsRunning" :description="t('org.clickDetectConflict')" />
-          </n-space>
-        </n-card>
-      </n-tab-pane>
+            <n-empty v-else-if="!conflictsRunning && conflicts" :description="t('org.noConflict')" style="padding:48px 0" />
+            <n-empty v-else-if="!conflictsRunning" :description="t('org.clickDetectConflict')" style="padding:48px 0" />
+          </div>
 
-      <!-- ================= 空文件夹 ================= -->
-      <n-tab-pane name="emptydirs" :tab="t('org.tabEmpty')">
-        <n-card>
-          <n-space vertical size="large">
-            <n-space align="center">
+          <!-- ================= 空文件夹 ================= -->
+          <div v-else-if="tab === 'emptydirs'" class="fb-org-stack">
+            <div class="fb-org-row">
               <n-button size="small" type="primary" ghost :loading="loadingDirs" @click="loadEmptyDirs">
                 {{ t('org.scanEmpty') }}
               </n-button>
@@ -862,11 +898,9 @@ onActivated(() => {
                 :loading="cleaningDirs" @click="cleanEmptyDirs">
                 {{ t('org.trashEmpty', { n: emptyDirs.length }) }}
               </n-button>
-              <n-text depth="3" style="font-size:12px">
-                {{ t('org.emptyHint') }}
-              </n-text>
-            </n-space>
-            <n-list v-if="emptyDirs.length" bordered style="max-height:420px;overflow:auto">
+              <n-text depth="3" style="font-size:12px">{{ t('org.emptyHint') }}</n-text>
+            </div>
+            <n-list v-if="emptyDirs.length" bordered>
               <n-list-item v-for="d in emptyDirs" :key="d">
                 <n-space justify="space-between" align="center" style="width:100%">
                   <n-text class="mono" style="font-size:12px">{{ d }}</n-text>
@@ -874,14 +908,15 @@ onActivated(() => {
                 </n-space>
               </n-list-item>
             </n-list>
-            <n-empty v-else-if="scanned" :description="t('org.noEmpty')" />
-          </n-space>
-        </n-card>
-      </n-tab-pane>
-    </n-tabs>
+            <n-empty v-else-if="scanned" :description="t('org.noEmpty')" style="padding:48px 0" />
+          </div>
+        </div>
+      </section>
+    </div>
 
     <!-- 组内对比：亲自看一眼再决定留哪一个 -->
     <n-modal :show="!!compare" preset="card" :title="t('org.cmpTitle')" style="width:880px"
+      :mask-closable="true" :close-on-esc="true"
       @update:show="(v) => { if (!v) compare = null }">
       <n-space vertical size="medium">
         <n-text depth="3" style="font-size:12px">{{ t('org.cmpHint') }}</n-text>
@@ -911,7 +946,8 @@ onActivated(() => {
       </template>
     </n-modal>
 
-    <n-modal v-model:show="showBatchOps" preset="card" :title="t('org.batchDetail')" style="width:860px">
+    <n-modal v-model:show="showBatchOps" preset="card" :title="t('org.batchDetail')" style="width:860px"
+      :mask-closable="true" :close-on-esc="true">
       <n-data-table :columns="[
         { title: t('org.colTime'), key: 'ts', width: 160, render: (r) => fmtTime(r.ts) },
         { title: t('org.colSrc'), key: 'src', ellipsis: { tooltip: true }, render: (r) => h('span', { class: 'mono' }, r.src) },
@@ -920,6 +956,7 @@ onActivated(() => {
     </n-modal>
 
     <n-modal v-model:show="showSaveTpl" preset="dialog" :title="t('org.saveTplTitle')"
+      :mask-closable="true" :close-on-esc="true"
       :positive-text="t('org.save')" :negative-text="t('org.cancel')" @positive-click="saveTemplateNow">
       {{ t('org.tplNameLabel') }}<n-input v-model:value="tplName" :placeholder="t('org.tplNamePh')" style="width:280px" />
       <br><n-text depth="3" style="font-size:12px">{{ t('org.tplNameHint') }}</n-text>

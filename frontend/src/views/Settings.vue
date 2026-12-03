@@ -3,7 +3,7 @@ import { ref, computed, onMounted, onUnmounted, onActivated, h } from 'vue'
 import {
   NCard, NButton, NSpace, NInput, NText, NTag, NDataTable, NSelect, NSwitch,
   NAlert, NProgress, NInputGroup, useMessage, NModal, NForm, NFormItem, NDescriptions, NDescriptionsItem,
-  NPopconfirm, NList, NListItem, NIcon,
+  NPopconfirm, NList, NListItem, NIcon, NPopover, NRadio, NRadioButton, NRadioGroup,
 } from 'naive-ui'
 import { EyeOutline, EyeOffOutline } from '@vicons/ionicons5'
 import { api, on } from '../lib/bridge'
@@ -42,6 +42,7 @@ onActivated(() => {
   lang.value = currentLocale()
   loadDbMaint()
   loadImgSem()
+  loadUserMemory()
 })
 
 // ---------- Ollama ----------
@@ -984,6 +985,71 @@ async function rerankDelete() {
   refreshRerank()
 }
 
+// 个人长期记忆（AI 偏好规则）总开关与极简规则列表
+const userMemoryEnabled = ref(true)
+const userPrefList = ref([])
+const newPrefText = ref('')
+const prefAdding = ref(false)
+
+async function loadUserMemory() {
+  try {
+    const [enRes, listRes] = await Promise.all([
+      api('mem_get_enabled'),
+      api('mem_list', 'active', '', ''),
+    ])
+    if (enRes && typeof enRes.enabled === 'boolean') userMemoryEnabled.value = enRes.enabled
+    userPrefList.value = listRes?.facts || []
+  } catch (e) { /* 忽略 */ }
+}
+
+async function toggleUserMemory(v) {
+  const r = await api('mem_set_enabled', !!v)
+  userMemoryEnabled.value = r ? !!r.enabled : !!v
+  message.success(userMemoryEnabled.value ? t('settings.m.userMemoryOn') : t('settings.m.userMemoryOff'))
+}
+
+async function addUserPref() {
+  const txt = newPrefText.value.trim()
+  if (!txt) return
+  prefAdding.value = true
+  try {
+    const r = await api('mem_add', txt, 'hard', 'pref:output', true)
+    if (r?.ok) {
+      newPrefText.value = ''
+      message.success(t('settings.m.prefAdded'))
+      await loadUserMemory()
+    } else {
+      message.warning(r?.error || 'Error')
+    }
+  } catch (e) { message.error(String(e)) }
+  prefAdding.value = false
+}
+
+async function removeUserPref(fid) {
+  if (!fid) return
+  try {
+    const r = await api('mem_forget', fid)
+    if (r?.ok) {
+      message.success(t('settings.m.prefRemoved'))
+      await loadUserMemory()
+    } else {
+      message.warning(r?.error || 'Error')
+    }
+  } catch (e) { message.error(String(e)) }
+}
+
+async function clearAllUserPrefs() {
+  try {
+    const r = await api('mem_forget_all')
+    if (r?.ok) {
+      message.success(t('settings.m.prefCleared'))
+      await loadUserMemory()
+    } else {
+      message.warning(r?.error || 'Error')
+    }
+  } catch (e) { message.error(String(e)) }
+}
+
 onMounted(() => {
   refresh()
   loadRules().then(applyFilter)
@@ -1001,6 +1067,7 @@ onMounted(() => {
   loadAutoOrganize()
   loadAbout()
   refreshRerank()
+  loadUserMemory()
   api('recommend_model').then((r) => (recommend.value = r))
 })
 </script>
@@ -1608,6 +1675,47 @@ onMounted(() => {
           </n-space>
 
           <n-space item-style="display:flex;align-items:center;gap:10px">
+            <n-switch :value="userMemoryEnabled" @update:value="toggleUserMemory" />
+            <div>
+              <n-text strong>{{ t('settings.userMemory') }}</n-text>
+              <n-text depth="3" style="display:block;font-size:12px">
+                {{ t('settings.userMemoryHint') }}
+              </n-text>
+            </div>
+          </n-space>
+
+          <div class="pref-box">
+            <div class="pref-head">
+              <div>
+                <n-text strong style="font-size:13px">{{ t('settings.aiPrefsTitle') }}</n-text>
+                <n-text depth="3" style="display:block;font-size:12px">{{ t('settings.aiPrefsHint') }}</n-text>
+              </div>
+              <n-popconfirm v-if="userPrefList.length > 0" @positive-click="clearAllUserPrefs">
+                <template #trigger>
+                  <n-button size="tiny" type="error" quaternary>{{ t('settings.aiPrefsClearAll') }}</n-button>
+                </template>
+                {{ t('settings.aiPrefsClearConfirm') }}
+              </n-popconfirm>
+            </div>
+            <div class="pref-input-row">
+              <n-input v-model:value="newPrefText" size="small" clearable
+                :placeholder="t('settings.aiPrefsPh')"
+                @keyup.enter="addUserPref" />
+              <n-button size="small" type="primary" secondary :loading="prefAdding"
+                :disabled="!newPrefText.trim()" @click="addUserPref">
+                {{ t('settings.add') }}
+              </n-button>
+            </div>
+            <div v-if="userPrefList.length" class="pref-list">
+              <div v-for="item in userPrefList" :key="item.fid" class="pref-row">
+                <span class="pref-text">{{ item.text }}</span>
+                <n-button size="tiny" quaternary type="error" @click="removeUserPref(item.fid)">×</n-button>
+              </div>
+            </div>
+            <n-text v-else depth="3" style="font-size:12px">{{ t('settings.aiPrefsEmpty') }}</n-text>
+          </div>
+
+          <n-space item-style="display:flex;align-items:center;gap:10px">
             <n-switch :value="!!imgSem?.enabled" @update:value="toggleImgSem" />
             <div>
               <n-text strong>{{ t('settings.imgSem') }}</n-text>
@@ -1781,7 +1889,8 @@ onMounted(() => {
       </n-card>
     </n-space>
 
-    <n-modal v-model:show="showAdd" preset="card" :title="t('settings.addRuleTitle')" style="width:420px">
+    <n-modal v-model:show="showAdd" preset="card" :title="t('settings.addRuleTitle')" style="width:420px"
+      :mask-closable="true" :close-on-esc="true">
       <n-space vertical>
         <n-input v-model:value="newRule.pattern" :placeholder="t('settings.ruleExtPh')" />
         <n-select v-model:value="newRule.category" :options="rules.categories.map(c => ({ label: catLabel(c), value: c }))" />
@@ -1791,9 +1900,61 @@ onMounted(() => {
     </n-modal>
 
     <n-modal v-model:show="pendingOverwrite" preset="dialog" type="warning"
+      :mask-closable="true" :close-on-esc="true"
       :title="t('settings.dbExistsTitle')" :positive-text="t('settings.dbExistsOk')" :negative-text="t('settings.cancel')"
       @positive-click="confirmOverwrite" @negative-click="pendingOverwrite = false">
       {{ t('settings.dbExistsBody', { p: pendingDir }) }}
     </n-modal>
   </div>
 </template>
+
+<style scoped>
+.pref-box {
+  margin-left: 52px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--fb-border, rgba(15, 23, 42, 0.08));
+  background: color-mix(in srgb, var(--fb-body-bg, #f4f6f4) 42%, var(--fb-card-bg, #ffffff));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pref-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pref-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pref-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--fb-card-bg, rgba(255, 255, 255, 0.78));
+  border: 1px solid var(--fb-border, rgba(15, 23, 42, 0.06));
+}
+
+.pref-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+</style>

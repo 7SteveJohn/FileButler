@@ -182,8 +182,8 @@ class WatchEngine:
     # ---------- 事件入口（watchdog 线程调用） ----------
 
     def touch(self, path):
-        """文件出现/修改：进防抖池等待稳定。"""
-        if is_temp_file(path) or _is_app_internal(path):
+        """文件出现/修改：前置过滤排除目录与临时文件后进防抖池等待稳定。"""
+        if is_temp_file(path) or _is_app_internal(path) or fileindex._under_skip_dir(path):
             return
         with self._lock:
             self._pending[path] = _StableFile(path)
@@ -198,7 +198,7 @@ class WatchEngine:
         self._queue.put(("moved_dir", src, dst))
 
     def move(self, src, dst):
-        if not is_temp_file(dst) and not _is_app_internal(dst):
+        if not is_temp_file(dst) and not _is_app_internal(dst) and not fileindex._under_skip_dir(dst):
             with self._lock:
                 self._pending[dst] = _StableFile(dst)
         # 跳过 app data 内的 src（不广播移除事件）
@@ -222,7 +222,7 @@ class WatchEngine:
             time.sleep(1.0)
 
     def _clean_under_dir(self, dir_path):
-        """目录被删除或移走时，同步清理其下的知识库文件与图片语义索引。"""
+        """目录被删除或移走时，同步清理其下的知识库、图片语义与正文索引。"""
         prefix = fileindex.like_dir_prefix(dir_path)
         conn = _db.get_conn()
         try:
@@ -243,6 +243,15 @@ class WatchEngine:
             _db.vec_index.invalidate()
         if img_del:
             _db.img_vec_index.invalidate()
+        _db.sync_dir_removed(dir_path)
+
+    def _enqueue_doc(self, p):
+        if p not in self._doc_queue:
+            self._doc_queue.append(p)
+
+    def _enqueue_img(self, p):
+        if p not in self._img_queue:
+            self._img_queue.append(p)
 
     def _drain_queue(self):
         while True:
@@ -256,6 +265,7 @@ class WatchEngine:
                     continue
                 if kind == "removed":
                     fileindex.remove_file(path)
+                    _db.sync_path_removed(path)
                     if self.on_removed:
                         self.on_removed(path)
                 elif kind == "removed_dir":
@@ -266,17 +276,18 @@ class WatchEngine:
                     self._clean_under_dir(path)
                     if extra and not _is_app_internal(extra) and os.path.isdir(extra):
                         from backend.core import scanner as _scanner
-                        for fi in _scanner.iter_scan_folder(extra, max_files=20000):
+                        items = [
+                            fi for fi in _scanner.iter_scan_folder(extra, max_files=20000)
+                            if not is_temp_file(fi["path"]) and not _is_app_internal(fi["path"])
+                        ]
+                        fileindex.upsert_files_batch(items)
+                        for fi in items:
                             p = fi["path"]
-                            if is_temp_file(p) or _is_app_internal(p):
-                                continue
-                            cat = fileindex.upsert_file(p)
-                            if cat:
-                                ext = fi.get("ext") or ""
-                                if ext in _DOC_EXTS:
-                                    self._doc_queue.append(p)
-                                elif ext in fileindex.IMAGE_EXTS:
-                                    self._img_queue.append(p)
+                            ext = fi.get("ext") or ""
+                            if ext in _DOC_EXTS:
+                                self._enqueue_doc(p)
+                            elif ext in fileindex.IMAGE_EXTS:
+                                self._enqueue_img(p)
                 if self.on_event:
                     self.on_event("added" if kind == "moved_dir" else kind,
                                   extra if kind == "moved_dir" and extra else path, None)
@@ -307,9 +318,9 @@ class WatchEngine:
                 if cat:
                     ext = os.path.splitext(path)[1].lstrip(".").lower()
                     if ext in _DOC_EXTS:
-                        self._doc_queue.append(path)
+                        self._enqueue_doc(path)
                     elif ext in fileindex.IMAGE_EXTS:
-                        self._img_queue.append(path)
+                        self._enqueue_img(path)
                     if self.on_event:
                         self.on_event("added", path, cat)
                     if self.on_organize:

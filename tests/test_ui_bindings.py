@@ -22,10 +22,14 @@ _BUILTIN = {"$event", "$refs", "$props", "$emit", "$slots", "$attrs",
 
 _IDENT = re.compile(r"[A-Za-z_$][\w$]*")
 _SCRIPT = re.compile(r"<script[^>]*>(.*?)</script>", re.S)
+_TPL = re.compile(r"<template[^>]*>([\s\S]*)</template>")
 _EVENT = re.compile(r'@[\w:.-]+="([^"]*)"')
 _VMODEL = re.compile(r'v-model(?::[\w-]+)?="([^"]*)"')
 _REF = re.compile(r'\bref="([^"]*)"')
 _VFOR = re.compile(r'v-for="([^"]*)"')
+_API_CALL = re.compile(r"""\bapi\s*\(\s*['"]([a-zA-Z0-9_]+)['"]""")
+_NTAG = re.compile(r"<n-([a-z0-9-]+)")
+_NAIVE_IMP = re.compile(r"""import\s*\{([^}]*)\}\s*from\s*['"]naive-ui['"]""")
 
 PASS, FAIL = 0, 0
 
@@ -127,6 +131,40 @@ def main():
                     used_fb.add(c)
     unstyled = sorted(used_fb - defined_cls)
     check("全部 fb-* 自定义样式类均在 CSS 中有定义", not unstyled, f"未定义样式: {unstyled}")
+
+    # API 契约守卫：前端所有静态 api('xxx'...) 必须在 backend.api.Api 类上存在对应方法
+    if _ROOT not in sys.path:
+        sys.path.insert(0, _ROOT)
+    from backend.api import Api
+
+    src_code_files = []
+    for root, dirs, names in os.walk(_SRC):
+        dirs[:] = [d for d in dirs if d not in ("node_modules", "dist")]
+        for n in names:
+            if n.endswith((".vue", ".js")):
+                src_code_files.append(os.path.join(root, n))
+    api_calls = set()
+    for p in src_code_files:
+        api_calls |= set(_API_CALL.findall(open(p, encoding="utf-8").read()))
+    missing_apis = sorted(name for name in api_calls if not hasattr(Api, name))
+    check(f"前端 {len(api_calls)} 个 api('...') 调用均在 backend.api.Api 中存在",
+          not missing_apis, f"缺失方法: {missing_apis}")
+
+    # Naive UI 按需打包守卫：移除 app.use(naive) 后每个 .vue 模板里的 <n-*> 必须显式导入
+    missing_naive = []
+    for p in files:
+        t_src = open(p, encoding="utf-8").read()
+        tm = _TPL.search(t_src)
+        tpl = tm.group(1) if tm else ""
+        tags = sorted(set(_NTAG.findall(tpl)))
+        pascal = ["N" + "".join(seg.capitalize() for seg in tag.split("-")) for tag in tags]
+        im = _NAIVE_IMP.search(t_src)
+        imps = set(re.findall(r"\b(N[A-Za-z0-9]+)\b", im.group(1))) if im else set()
+        miss = [c for c in pascal if c not in imps]
+        if miss:
+            missing_naive.append(f"{os.path.relpath(p, _ROOT)}: {miss}")
+    check("全部 .vue 模板 <n-*> 组件均有显式 naive-ui 导入",
+          not missing_naive, "; ".join(missing_naive))
 
     print(f"\n{'ALL PASS' if FAIL == 0 else 'FAILURES: ' + str(FAIL)} ({PASS} passed, {FAIL} failed)")
     return 1 if FAIL else 0

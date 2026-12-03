@@ -32,7 +32,10 @@ def find_duplicates(files, progress_cb=None):
     for i, paths in enumerate(candidates):
         if progress_cb and i % 20 == 0:
             progress_cb(i + 1, total)
-        size = os.path.getsize(paths[0])
+        try:
+            size = os.path.getsize(paths[0])
+        except OSError:
+            continue
         head_len = min(size, 65536)
         by_head = defaultdict(list)
         for p in paths:
@@ -42,6 +45,10 @@ def find_duplicates(files, progress_cb=None):
                 continue
         for head, hpaths in by_head.items():
             if len(hpaths) < 2:
+                continue
+            if size <= 65536:
+                # 小于等于头部采样长度时，头部哈希即全量哈希，免重读文件
+                groups[head].extend(hpaths)
                 continue
             for p in hpaths:
                 try:
@@ -53,9 +60,13 @@ def find_duplicates(files, progress_cb=None):
     result = []
     for h, paths in groups.items():
         if len(paths) > 1:
+            try:
+                sz = os.path.getsize(paths[0])
+            except OSError:
+                continue
             result.append({
                 "hash": h[:16],
-                "size": os.path.getsize(paths[0]),
+                "size": sz,
                 "paths": sorted(set(paths)),
             })
     result.sort(key=lambda g: -(g["size"] * (len(g["paths"]) - 1)))
