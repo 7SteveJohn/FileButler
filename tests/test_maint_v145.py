@@ -77,9 +77,31 @@ def main():
     db.init_db()
     fileindex.ensure_default_roots()
     db.init_db()   # file_index 建好后补齐 file_fts 虚拟表与触发器
+    # 夹具目录需避开 SKIP_DIRS（AppData 与仓库目录名含 FileButler 的 CI/clone 路径）：
+    # 优先使用 CI 提供的 RUNNER_TEMP（Windows 上为 D:\a\_temp），其次仓库 .test_tmp，
+    # 若仓库自身位于 FileButler 目录下，退到用户主目录临时文件夹并在结束时清理。
     root_repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    tmp_parent = os.path.join(root_repo, ".test_tmp")
-    os.makedirs(tmp_parent, exist_ok=True)
+    home_tmp = os.path.join(os.path.expanduser("~"), ".fb_test_tmp")
+    tmp_parent = None
+    created_home_tmp = False
+    for cand in (
+        os.environ.get("RUNNER_TEMP"),
+        os.path.join(root_repo, ".test_tmp"),
+        home_tmp,
+    ):
+        if not cand or fileindex._under_skip_dir(os.path.join(cand, "probe", "a.txt")):
+            continue
+        try:
+            existed = os.path.exists(cand)
+            os.makedirs(cand, exist_ok=True)
+            tmp_parent = cand
+            created_home_tmp = (cand == home_tmp and not existed)
+            break
+        except OSError:
+            continue
+    if not tmp_parent:
+        tmp_parent = os.path.join(root_repo, ".test_tmp")
+        os.makedirs(tmp_parent, exist_ok=True)
     work = tempfile.mkdtemp(prefix="fb_maint145_work_", dir=tmp_parent)
     srv = None
     hk_ctrl = None
@@ -423,6 +445,11 @@ def main():
             srv.stop()
         db.close_all_conns()
         shutil.rmtree(work, ignore_errors=True)
+        if created_home_tmp:
+            try:
+                os.rmdir(tmp_parent)
+            except OSError:
+                pass
         shutil.rmtree(_SANDBOX, ignore_errors=True)
 
     print(f"\n{'ALL PASS' if FAIL == 0 else 'FAILURES: ' + str(FAIL)} ({PASS} passed, {FAIL} failed)")
