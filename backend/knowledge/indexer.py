@@ -4,21 +4,22 @@ import sqlite3
 import struct
 import threading
 
-from backend import db
+from backend import db, idle
 from backend.core import scanner
 from backend.knowledge import chunker, parsers
 from backend import llm
-from backend.ollama_client import OllamaNotRunning
+from backend.ollama_client import OllamaNotRunning, get_index_perf_config
 
 # 批量循环期间用线程局部标记延后 vec_index.invalidate()，避免破坏单文件函数签名与测试 monkeypatch
 _batch_ctx = threading.local()
+# 超大文档分段向量化的单段最大切块数（避免一次在内存中堆积数百/数千条浮点向量）
+_EMBED_SEGMENT_CHUNKS = 64
 
 # numpy 惰性导入：仅在真正向量化时加载（省纯搜索用户的常驻内存）
 
 
 def _vec_to_blob(vec):
-    import numpy as np
-    return np.asarray(vec, dtype=np.float32).tobytes()
+    return db.encode_vec(vec)
 
 
 def add_folder(path, source="manual"):
@@ -158,6 +159,10 @@ def index_folder(folder_id, progress_cb=None, cancel=None):
     root = row["path"]
     if not os.path.isdir(root):
         return {"error": f"路径不可访问：{root}"}
+    if db.is_disk_critical():
+        ds = db.disk_watermark_status()
+        return {"error": f"数据盘剩余空间不足（仅剩 {ds['free_gb']} GB），已自动暂停索引，请先迁移数据目录或清理空间",
+                "paused_disk_low": True}
 
     if not llm.embed_available():
         raise OllamaNotRunning("向量模型未就绪：" + llm.embed_status()["reason"])
@@ -204,6 +209,16 @@ def index_folder(folder_id, progress_cb=None, cancel=None):
                     progress_cb("cancelled", i, len(todo), "")
                 return {"indexed": indexed, "skipped": skipped, "removed": 0,
                         "failed": failed, "cancelled": True}
+            if not idle.wait_until_idle(
+                cancel=cancel,
+                on_wait=(lambda _s, _t: progress_cb("idle_wait", i, len(todo), fi["name"]))
+                if progress_cb else None,
+            ):
+                db.vec_index.invalidate()
+                if progress_cb:
+                    progress_cb("cancelled", i, len(todo), "")
+                return {"indexed": indexed, "skipped": skipped, "removed": 0,
+                        "failed": failed, "cancelled": True}
             if progress_cb:
                 progress_cb("parse", i + 1, len(todo), fi["name"])
             status_one = _index_file_into_kb(
@@ -214,6 +229,11 @@ def index_folder(folder_id, progress_cb=None, cancel=None):
                 failed += 1
     finally:
         _batch_ctx.defer = prev_defer
+        if todo and get_index_perf_config().get("unload_after_batch") and hasattr(client, "unload_model"):
+            try:
+                client.unload_model(client.embed_model())
+            except Exception:
+                pass
 
     # 3. 清理已删除文件的索引
     removed = _clean_missing(folder_id)
@@ -267,13 +287,20 @@ def _index_file_into_kb(client, fi, folder_id):
     if not pieces:
         _mark_parse_failed(folder_id, fi, "文档有效内容切块为空")
         return "failed"
+    # 超大文档分段向量化并立即转为紧凑二进制，及时释放中间浮点列表以压低内存峰值
+    emb_id = _current_embed_id()
+    chunk_rows = []
     try:
-        vectors = client.embed(pieces)
+        for start in range(0, len(pieces), _EMBED_SEGMENT_CHUNKS):
+            seg = pieces[start:start + _EMBED_SEGMENT_CHUNKS]
+            vecs = client.embed(seg)
+            for offset, (piece, v) in enumerate(zip(seg, vecs)):
+                chunk_rows.append((start + offset, piece, db.chunk_btext(piece), _vec_to_blob(v)))
+            del vecs
     except Exception as e:
         _mark_parse_failed(folder_id, fi, f"向量嵌入失败：{str(e)[:120]}")
         return "failed"
 
-    emb_id = _current_embed_id()
     conn = db.get_conn()
     try:
         conn.execute("DELETE FROM chunks WHERE file_id IN "
@@ -284,13 +311,13 @@ def _index_file_into_kb(client, fi, folder_id):
             "VALUES(?,?,?,?,?,'ok',?,'',?)",
             (folder_id, fi["path"], fi["mtime"], fi["size"], None, parsers.parse_ver(), emb_id))
         fid = cur.lastrowid
-        rows = [(fid, seq, piece, db.chunk_btext(piece), _vec_to_blob(v))
-                for seq, (piece, v) in enumerate(zip(pieces, vectors))]
+        rows = [(fid, seq, piece, btext, blob) for seq, piece, btext, blob in chunk_rows]
         conn.executemany(
             "INSERT INTO chunks(file_id,seq,text,btext,vec) VALUES(?,?,?,?,?)", rows)
         conn.commit()
     finally:
         conn.close()
+    del chunk_rows, pieces
     if ext in ("md", "markdown"):
         try:
             from backend.knowledge import kb_mind
@@ -381,6 +408,8 @@ def index_files(paths, progress_cb=None):
     paths = [p for p in paths if os.path.splitext(p)[1].lstrip(".").lower() in parsers.SUPPORTED]
     if not paths:
         return {"indexed": 0, "failed": 0, "skipped": 0}
+    if db.is_disk_critical():
+        return {"indexed": 0, "failed": 0, "skipped": len(paths), "paused_disk_low": True}
     if not llm.embed_available():
         return {"error": "向量模型未就绪，跳过本轮自动索引：" + llm.embed_status()["reason"]}
     client = llm.get_embed_client()

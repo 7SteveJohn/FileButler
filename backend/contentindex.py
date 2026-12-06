@@ -241,8 +241,12 @@ def stop():
 
 
 def start(progress_cb=None):
-    """后台启动一轮增量索引。已在跑则直接返回当前进度。"""
+    """后台启动一轮增量索引。已在跑则直接返回当前进度；数据盘空间跌破红线时自动熔断。"""
     ensure()
+    if db.is_disk_critical():
+        ds = db.disk_watermark_status()
+        return {"ok": False, "paused_disk_low": True,
+                "error": f"数据盘剩余空间不足（仅剩 {ds['free_gb']} GB），已暂停正文索引"}
     with _lock:
         if _prog["running"]:
             return {"ok": True, "already": True}

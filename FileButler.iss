@@ -12,7 +12,7 @@
 ; 版本号需与 backend/__init__.py 的 __version__ 手工同步
 
 #define MyAppName "FileButler"
-#define MyAppVersion "1.5.0"
+#define MyAppVersion "1.5.5"
 #define MyAppExeName "FileButler.exe"
 
 ; PyInstaller onedir 产物目录；可用 ISCC /DSourceDir="dist_132\FileButler" 覆盖，
@@ -52,7 +52,7 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "启动 FileButler"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "启动 FileButler"; Flags: nowait postinstall; Check: ShouldLaunchAfterInstall
 
 [UninstallRun]
 ; 卸载前强制结束 FileButler 进程，避免文件被占用导致卸载残留
@@ -153,6 +153,16 @@ begin
     Effective := DefaultDataDir;
   if CompareText(StripTrailing(Chosen), StripTrailing(Effective)) = 0 then Exit;
   Result := Chosen;
+end;
+
+// 交互式安装按用户勾选启动；静默安装默认不弹窗，
+// 仅在应用内自动更新显式传入 /LAUNCHAFTER=1 时拉起新版窗口。
+function ShouldLaunchAfterInstall: Boolean;
+begin
+  if not WizardSilent then
+    Result := True
+  else
+    Result := ExpandConstant('{param:launchafter|0}') = '1';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

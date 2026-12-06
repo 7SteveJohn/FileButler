@@ -878,8 +878,22 @@ async function onImportFile(ev) {
 const about = ref(null)
 const checkingUpdate = ref(false)
 const updateInfo = ref(null)
+const updateMirrorMode = ref('auto')
+const updateMirrorOpts = computed(() => [
+  { label: t('settings.updMirrorAuto'), value: 'auto' },
+  { label: t('settings.updMirrorFast'), value: 'mirror' },
+  { label: t('settings.updMirrorDirect'), value: 'direct' },
+])
 async function loadAbout() {
   try { about.value = await api('app_version') } catch (e) { /* 忽略 */ }
+  try {
+    const us = await api('get_update_settings')
+    if (us && us.mode) updateMirrorMode.value = us.mode
+  } catch (e) { /* 忽略 */ }
+}
+async function changeUpdateMirror(val) {
+  updateMirrorMode.value = val
+  try { await api('set_update_settings', val) } catch (e) { /* 忽略 */ }
 }
 async function checkUpdate() {
   checkingUpdate.value = true
@@ -1050,6 +1064,107 @@ async function clearAllUserPrefs() {
   } catch (e) { message.error(String(e)) }
 }
 
+// ---------- 索引性能档位 / 空闲调度 / 磁盘水位 / 缩略图上限 / 高级设置折叠 ----------
+const perfCfg = ref({ profile: 'balanced', batch: 16, sleep_ms: 50, embed_cpu_only: false, idle_only: false, idle_seconds: 120 })
+const diskInfo = ref(null)
+const recDiskDir = ref('')
+const thumbStats = ref({ bytes: 0, count: 0, limit_mb: 512 })
+const compressingVec = ref(false)
+const clearingThumbs = ref(false)
+const showAdvanced = ref(false)
+
+const idleSecOpts = [
+  { label: '60 s', value: 60 },
+  { label: '120 s', value: 120 },
+  { label: '300 s', value: 300 },
+]
+const thumbLimitOpts = [
+  { label: '256 MB', value: 256 },
+  { label: '512 MB', value: 512 },
+  { label: '1024 MB', value: 1024 },
+  { label: '2048 MB', value: 2048 },
+]
+
+async function loadV155Settings() {
+  try {
+    const p = await api('get_index_perf_settings')
+    if (p && p.profile) perfCfg.value = p
+  } catch (e) { /* 忽略 */ }
+  try {
+    const ds = await api('disk_status')
+    if (ds) {
+      diskInfo.value = ds
+      if (ds.thumb_cache) thumbStats.value = ds.thumb_cache
+    }
+  } catch (e) { /* 忽略 */ }
+  try {
+    const dk = await api('system_disks')
+    if (dk && dk.current_on_system && dk.recommended_dir) recDiskDir.value = dk.recommended_dir
+    else recDiskDir.value = ''
+  } catch (e) { /* 忽略 */ }
+}
+
+async function savePerfProfile(profile) {
+  try {
+    const r = await api('set_index_perf_settings', profile)
+    if (r && r.ok) perfCfg.value = r
+  } catch (e) { message.error(String(e)) }
+}
+async function toggleEmbedCpuOnly(val) {
+  try {
+    const r = await api('set_index_perf_settings', null, !!val)
+    if (r && r.ok) perfCfg.value = r
+  } catch (e) { message.error(String(e)) }
+}
+async function toggleIdleOnly(val) {
+  try {
+    const r = await api('set_index_perf_settings', null, null, !!val)
+    if (r && r.ok) perfCfg.value = r
+  } catch (e) { message.error(String(e)) }
+}
+async function changeIdleSeconds(sec) {
+  try {
+    const r = await api('set_index_perf_settings', null, null, null, sec)
+    if (r && r.ok) perfCfg.value = r
+  } catch (e) { message.error(String(e)) }
+}
+async function doCompressVectors() {
+  compressingVec.value = true
+  try {
+    const r = await api('compress_vectors')
+    if (r && r.ok) {
+      message.success(r.converted > 0
+        ? t('settings.compressVecDone', { n: r.converted })
+        : t('settings.compressVecNone'))
+      await loadDbMaint()
+    }
+  } catch (e) { message.error(String(e)) }
+  finally { compressingVec.value = false }
+}
+async function changeThumbLimit(mb) {
+  try {
+    const r = await api('set_thumb_cache_settings', mb)
+    if (r && r.ok) thumbStats.value = { bytes: r.bytes, count: r.count, limit_mb: r.limit_mb }
+  } catch (e) { message.error(String(e)) }
+}
+async function doClearThumbs() {
+  clearingThumbs.value = true
+  try {
+    const r = await api('clear_thumb_cache')
+    if (r && r.ok) {
+      thumbStats.value = { bytes: r.bytes, count: r.count, limit_mb: r.limit_mb }
+      message.success(t('diskBanner.cleared', { mb: (r.freed_bytes / 1048576).toFixed(1) }))
+      await loadV155Settings()
+    }
+  } catch (e) { message.error(String(e)) }
+  finally { clearingThumbs.value = false }
+}
+function useRecommendedDiskDir() {
+  if (!recDiskDir.value) return
+  pendingDir.value = recDiskDir.value
+  applyDataDir(false)
+}
+
 onMounted(() => {
   refresh()
   loadRules().then(applyFilter)
@@ -1068,6 +1183,7 @@ onMounted(() => {
   loadAbout()
   refreshRerank()
   loadUserMemory()
+  loadV155Settings()
   api('recommend_model').then((r) => (recommend.value = r))
 })
 </script>
@@ -1291,6 +1407,41 @@ onMounted(() => {
         </n-space>
       </n-card>
 
+      <!-- ============ 索引性能与空闲调度 ============ -->
+      <n-card :title="t('settings.perfTitle')">
+        <n-space vertical size="medium">
+          <n-space align="center">
+            <n-text strong>{{ t('settings.perfProfile') }}：</n-text>
+            <n-radio-group :value="perfCfg.profile" size="small" @update:value="savePerfProfile">
+              <n-radio-button value="low">{{ t('settings.perfLow') }}</n-radio-button>
+              <n-radio-button value="balanced">{{ t('settings.perfBal') }}</n-radio-button>
+              <n-radio-button value="fast">{{ t('settings.perfFast') }}</n-radio-button>
+            </n-radio-group>
+          </n-space>
+          <n-text depth="3" style="font-size:12.5px">
+            {{ perfCfg.profile === 'low' ? t('settings.perfLowDesc')
+              : perfCfg.profile === 'fast' ? t('settings.perfFastDesc')
+              : t('settings.perfBalDesc') }}
+          </n-text>
+          <n-space item-style="display:flex;align-items:center;gap:10px">
+            <n-switch :value="!!perfCfg.embed_cpu_only" @update:value="toggleEmbedCpuOnly" />
+            <div>
+              <n-text strong>{{ t('settings.embedCpuOnly') }}</n-text>
+              <n-text depth="3" style="display:block;font-size:12px">{{ t('settings.embedCpuOnlyHint') }}</n-text>
+            </div>
+          </n-space>
+          <n-space item-style="display:flex;align-items:center;gap:10px">
+            <n-switch :value="!!perfCfg.idle_only" @update:value="toggleIdleOnly" />
+            <div>
+              <n-text strong>{{ t('settings.idleOnly') }}</n-text>
+              <n-text depth="3" style="display:block;font-size:12px">{{ t('settings.idleOnlyHint') }}</n-text>
+            </div>
+            <n-select v-if="perfCfg.idle_only" :value="perfCfg.idle_seconds" :options="idleSecOpts"
+              size="tiny" style="width:96px" @update:value="changeIdleSeconds" />
+          </n-space>
+        </n-space>
+      </n-card>
+
       <!-- ============ 数据存储位置 ============ -->
       <n-card :title="t('settings.dataTitle')">
         <n-space vertical size="medium" v-if="dataDir">
@@ -1359,16 +1510,37 @@ onMounted(() => {
               {{ t('settings.wal', { size: fmtMB(dbMaint.wal_size) }) }}
             </n-tag>
             <n-tag size="small" round depth="2">{{ t('settings.backups', { n: dbMaint.backups }) }}</n-tag>
+            <n-tag v-if="diskInfo" size="small" round
+              :type="diskInfo.level === 'critical' ? 'error' : (diskInfo.level === 'warn' ? 'warning' : 'success')">
+              {{ t('settings.diskFreeTag', { drive: diskInfo.drive, free: diskInfo.free_gb }) }}
+            </n-tag>
           </div>
           <n-text depth="3" style="font-size:12.5px">
             {{ t('settings.vacHint') }}
           </n-text>
-          <n-space>
+          <n-space align="center">
             <n-button size="small" round type="primary" ghost :loading="dbMaint.vacuum_running"
               :disabled="dbMaint.vacuum_running" @click="doVacuum">
               {{ dbMaint.vacuum_running ? t('settings.vacuuming') : t('settings.vacuum') }}
             </n-button>
-            <n-button size="small" round @click="loadDbMaint">{{ t('settings.refresh') }}</n-button>
+            <n-button size="small" round secondary :loading="compressingVec" @click="doCompressVectors">
+              {{ t('settings.compressVec') }}
+            </n-button>
+            <n-button v-if="recDiskDir" size="small" round type="warning" secondary @click="useRecommendedDiskDir">
+              {{ t('settings.diskRecBtn', { dir: recDiskDir }) }}
+            </n-button>
+            <n-button size="small" round @click="loadDbMaint(); loadV155Settings()">{{ t('settings.refresh') }}</n-button>
+          </n-space>
+          <n-space align="center" size="small">
+            <n-text depth="2" style="font-size:12.5px">{{ t('settings.thumbLimit') }}：</n-text>
+            <n-select :value="thumbStats.limit_mb" :options="thumbLimitOpts" size="tiny" style="width:110px"
+              @update:value="changeThumbLimit" />
+            <n-text depth="3" style="font-size:12px">
+              {{ t('settings.thumbStats', { mb: (thumbStats.bytes / 1048576).toFixed(1), n: thumbStats.count }) }}
+            </n-text>
+            <n-button size="tiny" quaternary :loading="clearingThumbs" @click="doClearThumbs">
+              {{ t('settings.thumbClear') }}
+            </n-button>
           </n-space>
         </n-space>
       </n-card>
@@ -1495,48 +1667,150 @@ onMounted(() => {
         </n-space>
       </n-card>
 
-      <!-- ============ 配置导出 / 导入 ============ -->
-      <n-card :title="t('settings.cfgTitle')">
-        <n-space vertical size="medium">
-          <n-space align="center">
-            <n-button size="small" round type="primary" ghost @click="exportConfig">{{ t('settings.exportCfg') }}</n-button>
-            <n-button size="small" round @click="triggerImport">{{ t('settings.importCfg') }}</n-button>
-            <input ref="importFileEl" type="file" accept=".json,application/json"
-              style="display:none" @change="onImportFile" />
+      <!-- ============ 高级设置折叠开关 + 统一展开区 ============ -->
+      <div style="display:flex;flex-direction:column;gap:16px">
+        <n-card size="small">
+          <n-space align="center" justify="space-between" style="width:100%">
+            <div>
+              <n-text strong>{{ t('settings.showAdvanced') }}</n-text>
+              <n-text depth="3" style="display:block;font-size:12px">{{ t('settings.showAdvancedHint') }}</n-text>
+            </div>
+            <n-switch v-model:value="showAdvanced" />
           </n-space>
-          <n-text depth="3" style="font-size:12px">
-            {{ t('settings.cfgHint') }}
-          </n-text>
-        </n-space>
-      </n-card>
+        </n-card>
 
-      <!-- ============ 模型管理 ============ -->
-      <n-card :title="t('settings.modelsTitle')">
-        <n-space vertical size="large">
-          <n-list bordered v-if="modelsDetail.length">
-            <n-list-item v-for="m in modelsDetail" :key="m.name">
-              <n-space justify="space-between" align="center" style="width:100%">
-                <n-space align="center">
-                  <n-text class="mono" strong>{{ m.name }}</n-text>
-                  <n-tag size="small" type="success" v-if="m.is_chat">{{ t('settings.tagCurrent') }}</n-tag>
-                  <n-tag size="small" type="info" v-if="m.is_embed">{{ t('settings.tagEmbedM') }}</n-tag>
-                  <n-tag size="small" type="warning" v-if="m.is_vl">{{ t('settings.tagVl') }}</n-tag>
-                  <n-text depth="3">{{ (m.size / 1e9).toFixed(1) }} GB</n-text>
-                </n-space>
-                <n-popconfirm @positive-click="deleteModel(m.name)">
-                  <template #trigger>
-                    <n-button size="small" type="error" ghost :loading="deleting">{{ t('settings.del') }}</n-button>
-                  </template>
-                  {{ t('settings.delConfirm', { name: m.name, size: (m.size / 1e9).toFixed(1) }) }}
-                  {{ t('settings.delWarn') }}
-                  <template v-if="m.is_chat || m.is_embed"><br/><b>{{ t('settings.delWarn2') }}</b></template>
-                </n-popconfirm>
+        <div v-show="showAdvanced" style="display:flex;flex-direction:column;gap:16px">
+          <n-alert type="info" :bordered="false">{{ t('settings.advancedBanner') }}</n-alert>
+
+          <!-- ============ 配置导出 / 导入 ============ -->
+          <n-card :title="t('settings.cfgTitle')">
+            <n-space vertical size="medium">
+              <n-space align="center">
+                <n-button size="small" round type="primary" ghost @click="exportConfig">{{ t('settings.exportCfg') }}</n-button>
+                <n-button size="small" round @click="triggerImport">{{ t('settings.importCfg') }}</n-button>
+                <input ref="importFileEl" type="file" accept=".json,application/json"
+                  style="display:none" @change="onImportFile" />
               </n-space>
-            </n-list-item>
-          </n-list>
-          <n-text v-else depth="3">{{ t('settings.noModel') }}</n-text>
-        </n-space>
-      </n-card>
+              <n-text depth="3" style="font-size:12px">
+                {{ t('settings.cfgHint') }}
+              </n-text>
+            </n-space>
+          </n-card>
+
+          <!-- ============ 模型管理 ============ -->
+          <n-card :title="t('settings.modelsTitle')">
+            <n-space vertical size="large">
+              <n-list bordered v-if="modelsDetail.length">
+                <n-list-item v-for="m in modelsDetail" :key="m.name">
+                  <n-space justify="space-between" align="center" style="width:100%">
+                    <n-space align="center">
+                      <n-text class="mono" strong>{{ m.name }}</n-text>
+                      <n-tag size="small" type="success" v-if="m.is_chat">{{ t('settings.tagCurrent') }}</n-tag>
+                      <n-tag size="small" type="info" v-if="m.is_embed">{{ t('settings.tagEmbedM') }}</n-tag>
+                      <n-tag size="small" type="warning" v-if="m.is_vl">{{ t('settings.tagVl') }}</n-tag>
+                      <n-text depth="3">{{ (m.size / 1e9).toFixed(1) }} GB</n-text>
+                    </n-space>
+                    <n-popconfirm @positive-click="deleteModel(m.name)">
+                      <template #trigger>
+                        <n-button size="small" type="error" ghost :loading="deleting">{{ t('settings.del') }}</n-button>
+                      </template>
+                      {{ t('settings.delConfirm', { name: m.name, size: (m.size / 1e9).toFixed(1) }) }}
+                      {{ t('settings.delWarn') }}
+                      <template v-if="m.is_chat || m.is_embed"><br/><b>{{ t('settings.delWarn2') }}</b></template>
+                    </n-popconfirm>
+                  </n-space>
+                </n-list-item>
+              </n-list>
+              <n-text v-else depth="3">{{ t('settings.noModel') }}</n-text>
+            </n-space>
+          </n-card>
+
+          <!-- ============ Rerank 检索精排 ============ -->
+          <n-card>
+            <template #header>
+              {{ t('settings.rerankTitle') }}<n-popover trigger="hover" placement="right-start" :style="{ maxWidth: '440px' }">
+                <template #trigger>
+                  <n-button text size="tiny" style="font-size:12px;padding:0 0 0 4px;vertical-align:middle">ⓘ</n-button>
+                </template>
+                {{ t('settings.rerankHint') }}
+              </n-popover>
+            </template>
+            <n-space vertical size="small">
+              <n-space size="small" align="center" style="margin-top:4px">
+                <n-switch
+                  :value="rerank?.enabled || false"
+                  :disabled="!rerank?.runtime || !rerank?.downloaded"
+                  @update:value="toggleRerank" />
+                <n-text style="font-size:12.5px">
+                  {{ !rerank?.runtime ? t('settings.rkNoRuntime')
+                      : !rerank?.downloaded ? t('settings.rkNoModel')
+                      : rerank.enabled ? t('settings.rkOn') : t('settings.rkOff') }}
+                </n-text>
+                <template v-if="rerank?.runtime && !rerank?.downloaded">
+                  <n-button size="small" type="primary" ghost :loading="rerank?.download?.downloading"
+                    @click="rerankDownload">
+                    {{ rerank?.download?.downloading ? t('settings.rkDownloading') : t('settings.rkDownload') }}
+                  </n-button>
+                  <n-text depth="3" style="font-size:12px">
+                    {{ rerank?.download?.downloading
+                        ? (rerank.download.pct + '% · ' + ((rerank.download.done_bytes || 0) / 1048576).toFixed(0) + ' MB')
+                        : t('settings.rkSize') }}
+                  </n-text>
+                </template>
+                <template v-if="rerank?.downloaded">
+                  <n-popconfirm @positive-click="rerankDelete">
+                    <template #trigger>
+                      <n-button size="small" quaternary type="error">{{ t('settings.rkDel') }}</n-button>
+                    </template>
+                    {{ t('settings.rkDelHint') }}
+                  </n-popconfirm>
+                  <n-text depth="3" style="font-size:12px">
+                    {{ t('settings.rkReady', { size: ((rerank.size_bytes || 0) / 1048576).toFixed(0) }) }}
+                  </n-text>
+                </template>
+              </n-space>
+              <n-text v-if="rerank?.failed" type="warning" style="font-size:12px">
+                {{ t('settings.rkFail', { e: rerank.error }) }}
+              </n-text>
+            </n-space>
+          </n-card>
+
+          <!-- ============ 排除目录 ============ -->
+          <n-card :title="t('settings.exclTitle')">
+            <n-space vertical size="large">
+              <n-space>
+                <n-button type="primary" @click="addExclude">{{ t('settings.exclAdd') }}</n-button>
+                <n-text depth="3">{{ t('settings.exclHint') }}</n-text>
+              </n-space>
+              <n-list v-if="excludes.length" bordered size="small">
+                <n-list-item v-for="r in excludes" :key="r.id">
+                  <n-space justify="space-between" style="width:100%" align="center">
+                    <n-space>
+                      <n-text class="mono" style="font-size:12.5px">{{ r.path }}</n-text>
+                      <n-text depth="3" style="font-size:12px">{{ new Date(r.added_at * 1000).toLocaleString() }}</n-text>
+                    </n-space>
+                    <n-button size="tiny" type="error" ghost @click="removeExclude(r.id)">{{ t('settings.exclRemove') }}</n-button>
+                  </n-space>
+                </n-list-item>
+              </n-list>
+              <n-text v-else depth="3">{{ t('settings.exclEmpty') }}</n-text>
+            </n-space>
+          </n-card>
+
+          <!-- ============ 分类规则 ============ -->
+          <n-card :title="t('settings.rulesTitle')">
+            <n-space vertical size="large">
+              <n-space>
+                <n-input v-model:value="filterExt" :placeholder="t('settings.rulePh')" style="width:240px" @input="applyFilter" />
+                <n-button type="primary" @click="showAdd = true">{{ t('settings.ruleAdd') }}</n-button>
+                <n-text depth="3">{{ t('settings.ruleCount', { n: rules.rules.length }) }}</n-text>
+              </n-space>
+              <n-data-table :columns="ruleColumns" :data="filteredRules" :max-height="360" size="small"
+                :row-key="(r) => r.pattern" />
+            </n-space>
+          </n-card>
+        </div>
+      </div>
 
       <!-- ============ 全盘内容索引 ============ -->
       <n-card>
@@ -1573,56 +1847,6 @@ onMounted(() => {
           <n-text v-if="ci?.status?.budget_hit || (ci?.plan && ci.plan.budget.docs_left === 0)"
             type="warning" style="font-size:12px">
             {{ t('settings.ciBudgetHit') }}
-          </n-text>
-        </n-space>
-      </n-card>
-
-      <!-- ============ Rerank 检索精排 ============ -->
-      <n-card>
-        <template #header>
-          {{ t('settings.rerankTitle') }}<n-popover trigger="hover" placement="right-start" :style="{ maxWidth: '440px' }">
-            <template #trigger>
-              <n-button text size="tiny" style="font-size:12px;padding:0 0 0 4px;vertical-align:middle">ⓘ</n-button>
-            </template>
-            {{ t('settings.rerankHint') }}
-          </n-popover>
-        </template>
-        <n-space vertical size="small">
-          <n-space size="small" align="center" style="margin-top:4px">
-            <n-switch
-              :value="rerank?.enabled || false"
-              :disabled="!rerank?.runtime || !rerank?.downloaded"
-              @update:value="toggleRerank" />
-            <n-text style="font-size:12.5px">
-              {{ !rerank?.runtime ? t('settings.rkNoRuntime')
-                  : !rerank?.downloaded ? t('settings.rkNoModel')
-                  : rerank.enabled ? t('settings.rkOn') : t('settings.rkOff') }}
-            </n-text>
-            <template v-if="rerank?.runtime && !rerank?.downloaded">
-              <n-button size="small" type="primary" ghost :loading="rerank?.download?.downloading"
-                @click="rerankDownload">
-                {{ rerank?.download?.downloading ? t('settings.rkDownloading') : t('settings.rkDownload') }}
-              </n-button>
-              <n-text depth="3" style="font-size:12px">
-                {{ rerank?.download?.downloading
-                    ? (rerank.download.pct + '% · ' + ((rerank.download.done_bytes || 0) / 1048576).toFixed(0) + ' MB')
-                    : t('settings.rkSize') }}
-              </n-text>
-            </template>
-            <template v-if="rerank?.downloaded">
-              <n-popconfirm @positive-click="rerankDelete">
-                <template #trigger>
-                  <n-button size="small" quaternary type="error">{{ t('settings.rkDel') }}</n-button>
-                </template>
-                {{ t('settings.rkDelHint') }}
-              </n-popconfirm>
-              <n-text depth="3" style="font-size:12px">
-                {{ t('settings.rkReady', { size: ((rerank.size_bytes || 0) / 1048576).toFixed(0) }) }}
-              </n-text>
-            </template>
-          </n-space>
-          <n-text v-if="rerank?.failed" type="warning" style="font-size:12px">
-            {{ t('settings.rkFail', { e: rerank.error }) }}
           </n-text>
         </n-space>
       </n-card>
@@ -1737,8 +1961,11 @@ onMounted(() => {
                 <n-button v-if="!imgSem.model_ready" size="tiny" type="primary" ghost @click="pullVl">
                   {{ t('settings.imgDownload') }}
                 </n-button>
-                <n-button v-if="imgSem.pending && (imgSem.model_ready || winOcrOk)" size="tiny" @click="api('describe_backlog')">
+                <n-button v-if="!imgDescProgress && imgSem.pending && (imgSem.model_ready || winOcrOk)" size="tiny" @click="api('describe_backlog')">
                   {{ t('settings.imgBackfill') }}
+                </n-button>
+                <n-button v-if="imgDescProgress" size="tiny" type="error" ghost @click="api('stop_img_describe')">
+                  {{ t('settings.imgStop') }}
                 </n-button>
               </n-space>
               <n-progress v-if="imgDescProgress"
@@ -1790,41 +2017,6 @@ onMounted(() => {
             <n-text depth="3">{{ t('settings.watchHint') }}</n-text>
           </n-space>
           <n-data-table v-if="watchRoots.length" :columns="rootColumns" :data="watchRoots" size="small" />
-        </n-space>
-      </n-card>
-
-      <!-- ============ 排除目录 ============ -->
-      <n-card :title="t('settings.exclTitle')">
-        <n-space vertical size="large">
-          <n-space>
-            <n-button type="primary" @click="addExclude">{{ t('settings.exclAdd') }}</n-button>
-            <n-text depth="3">{{ t('settings.exclHint') }}</n-text>
-          </n-space>
-          <n-list v-if="excludes.length" bordered size="small">
-            <n-list-item v-for="r in excludes" :key="r.id">
-              <n-space justify="space-between" style="width:100%" align="center">
-                <n-space>
-                  <n-text class="mono" style="font-size:12.5px">{{ r.path }}</n-text>
-                  <n-text depth="3" style="font-size:12px">{{ new Date(r.added_at * 1000).toLocaleString() }}</n-text>
-                </n-space>
-                <n-button size="tiny" type="error" ghost @click="removeExclude(r.id)">{{ t('settings.exclRemove') }}</n-button>
-              </n-space>
-            </n-list-item>
-          </n-list>
-          <n-text v-else depth="3">{{ t('settings.exclEmpty') }}</n-text>
-        </n-space>
-      </n-card>
-
-      <!-- ============ 分类规则 ============ -->
-      <n-card :title="t('settings.rulesTitle')">
-        <n-space vertical size="large">
-          <n-space>
-            <n-input v-model:value="filterExt" :placeholder="t('settings.rulePh')" style="width:240px" @input="applyFilter" />
-            <n-button type="primary" @click="showAdd = true">{{ t('settings.ruleAdd') }}</n-button>
-            <n-text depth="3">{{ t('settings.ruleCount', { n: rules.rules.length }) }}</n-text>
-          </n-space>
-          <n-data-table :columns="ruleColumns" :data="filteredRules" :max-height="360" size="small"
-            :row-key="(r) => r.pattern" />
         </n-space>
       </n-card>
 
@@ -1881,6 +2073,11 @@ onMounted(() => {
               {{ t('settings.rollback') }}
             </n-button>
             <n-text depth="3" style="font-size:12px">{{ t('settings.rollbackHint') }}</n-text>
+          </n-space>
+          <n-space align="center" size="small">
+            <n-text depth="3" style="font-size:12px">{{ t('settings.updMirrorLabel') }}：</n-text>
+            <n-select :value="updateMirrorMode" :options="updateMirrorOpts" size="tiny"
+              style="width:240px" @update:value="changeUpdateMirror" />
           </n-space>
           <n-text depth="3" style="font-size:12.5px">
             {{ t('settings.aboutDesc') }}

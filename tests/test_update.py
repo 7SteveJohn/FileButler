@@ -176,6 +176,43 @@ def main():
     check("_ver_key rejects junk", Api._ver_key("nightly") is None)
     check("current version parsed", Api._ver_key(cur_ver) is not None, cur_ver)
 
+    # 6. 国内镜像候选 URL 策略与配置持久化
+    gh_url = "https://github.com/7SteveJohn/FileButler/releases/download/v1.5.5/FileButler-Setup-1.5.5.exe"
+    auto_urls = Api._update_candidate_urls(gh_url, mode="auto")
+    check("auto starts with direct", auto_urls[0] == gh_url and len(auto_urls) >= 2, str(auto_urls))
+    mirror_urls = Api._update_candidate_urls(gh_url, mode="mirror", custom_prefix="https://my.mirror.cn")
+    check("mirror puts custom first and direct last",
+          mirror_urls[0] == "https://my.mirror.cn/" + gh_url and mirror_urls[-1] == gh_url,
+          str(mirror_urls))
+    direct_urls = Api._update_candidate_urls(gh_url, mode="direct")
+    check("direct only returns origin", direct_urls == [gh_url], str(direct_urls))
+    local_urls = Api._update_candidate_urls(base + "/pkg.exe", mode="mirror")
+    check("non-github url untouched", local_urls == [base + "/pkg.exe"], str(local_urls))
+
+    r_set = api.set_update_settings(mode="mirror", mirror_prefix="https://m.example.com/")
+    check("set_update_settings ok", r_set.get("ok") is True and r_set.get("mode") == "mirror", str(r_set))
+    got_s = api.get_update_settings()
+    check("get_update_settings persisted",
+          got_s.get("mode") == "mirror" and got_s.get("mirror_prefix") == "https://m.example.com/",
+          str(got_s))
+
+    # 7. 首选源失败自动切换备用源成功下载
+    orig_cand = api._update_candidate_urls
+    api._update_candidate_urls = lambda u, mode="auto", custom_prefix="": [base + "/missing.exe", base + "/pkg.exe"]
+    win.events.clear()
+    api.download_update()
+    fb_done = wait_event(win, "update_done")
+    api._update_candidate_urls = orig_cand
+    check("fallback mirror download succeeded", fb_done is not None and os.path.isfile(fb_done.get("path", "")),
+          str(fb_done))
+
+    # 8. FileButler.iss 静默升级自动重启配置核验
+    iss_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "FileButler.iss")
+    iss_text = open(iss_path, encoding="utf-8").read()
+    check("iss uses ShouldLaunchAfterInstall",
+          "Check: ShouldLaunchAfterInstall" in iss_text and "skipifsilent" not in iss_text)
+    check("iss checks launchafter param", "param:launchafter" in iss_text)
+
     srv.shutdown()
     shutil.rmtree(api.UPDATE_DIR, ignore_errors=True)
     print(f"\n{'ALL PASS' if FAIL == 0 else 'FAILURES: ' + str(FAIL)} ({PASS} passed, {FAIL} failed)")

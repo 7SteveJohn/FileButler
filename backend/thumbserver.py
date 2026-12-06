@@ -24,7 +24,19 @@ def thumb_dir():
 
 
 THUMB_SIZE = 256
-MAX_CACHE_BYTES = 2 * 1024 * 1024 * 1024  # 2GB
+DEFAULT_CACHE_MB = 512
+MAX_CACHE_BYTES = DEFAULT_CACHE_MB * 1024 * 1024  # 512MB 默认上限（可配置）
+_LRU_TOUCH_INTERVAL_S = 86400.0  # 命中缓存超 24h 才刷新一次 mtime，实现低写放大 LRU
+
+
+def max_cache_bytes():
+    """读取当前缩略图缓存上限（字节），默认 512MB（范围 64MB~4096MB）。"""
+    try:
+        mb = int(db.get_setting("thumb_cache_max_mb", str(DEFAULT_CACHE_MB)) or DEFAULT_CACHE_MB)
+    except (TypeError, ValueError):
+        mb = DEFAULT_CACHE_MB
+    mb = max(64, min(4096, mb))
+    return mb * 1024 * 1024
 _gen_lock = threading.Lock()
 _path_locks = {}  # 缓存路径 -> 生成锁（同图并发请求只生成一次）
 _cleanup_lock = threading.Lock()
@@ -59,6 +71,11 @@ def generate_thumb(src_path):
     except OSError:
         return None
     if os.path.exists(cache):
+        try:
+            if time.time() - os.path.getmtime(cache) > _LRU_TOUCH_INTERVAL_S:
+                os.utime(cache, None)
+        except OSError:
+            pass
         return cache
     with _lock_for(cache):
         if os.path.exists(cache):  # 等锁期间别的请求可能已生成
@@ -178,12 +195,13 @@ def _system_icon_png(ext):
         return None
 
 
-def _run_cleanup():
-    """缓存超限时删最旧的文件（仅由限频触发）。"""
+def _run_cleanup(limit_bytes=None):
+    """缓存超限时按 LRU 删最久未访问的文件（仅由限频或水位预警触发）。"""
     try:
         tdir = thumb_dir()
         if not os.path.isdir(tdir):
-            return
+            return 0
+        limit = max_cache_bytes() if limit_bytes is None else int(limit_bytes)
         files = []
         for fn in os.listdir(tdir):
             if fn.endswith(".tmp"):
@@ -194,19 +212,44 @@ def _run_cleanup():
             except OSError:
                 continue
         total = sum(s for _, s, _ in files)
-        if total <= MAX_CACHE_BYTES:
-            return
+        if total <= limit:
+            return 0
         files.sort()
+        freed = 0
+        target = int(limit * 0.8)
         for _, size, fp in files:
-            if total <= MAX_CACHE_BYTES * 0.8:
+            if total <= target:
                 break
             try:
                 os.remove(fp)
                 total -= size
+                freed += size
             except OSError:
                 pass
+        return freed
     except OSError:
-        pass
+        return 0
+
+
+def cache_stats():
+    """统计缩略图缓存体积与文件数。"""
+    tdir = thumb_dir()
+    total, count = 0, 0
+    if os.path.isdir(tdir):
+        for fn in os.listdir(tdir):
+            if fn.endswith(".tmp"):
+                continue
+            try:
+                total += os.path.getsize(os.path.join(tdir, fn))
+                count += 1
+            except OSError:
+                continue
+    return {"bytes": total, "count": count, "limit_mb": max_cache_bytes() // (1024 * 1024)}
+
+
+def clear_cache():
+    """清空缩略图缓存目录，返回释放字节数。"""
+    return _run_cleanup(limit_bytes=0)
 
 
 def _maybe_cleanup():

@@ -1100,6 +1100,16 @@ async function searchContent() {
   }
   if (seq === contentSeq) contentLoading.value = false
 }
+function goToView(target) {
+  window.dispatchEvent(new CustomEvent('fb-goto', { detail: target }))
+}
+function clearSearchAndFilters() {
+  query.value = ''
+  category.value = null
+  contentResults.value = null
+  page.value = 1
+  refresh()
+}
 // 内容命中：图片走灯箱，其余走内置预览；PDF 按命中块的 [第N页] 直接定位
 function openContentFile(p, hint) {
   if (isContentImg({ file_path: p })) { openPreviewByPath(p); return }
@@ -1412,6 +1422,25 @@ refresh()
           <n-data-table v-else :columns="batchColumns" :data="items" :loading="loading"
             size="small" :row-key="(r) => r.path" :row-props="rowProps"
             v-model:checked-row-keys="checkedRows" />
+
+          <!-- 搜索 0 结果智能引导条 -->
+          <n-alert v-if="query && !loading && !items.length" type="info" :bordered="false" style="margin-top:12px"
+            :title="t('files.zeroGuide.title', { q: query })">
+            <n-space vertical size="small">
+              <n-text depth="2" style="font-size:12.5px">{{ t('files.zeroGuide.hint') }}</n-text>
+              <n-space size="small">
+                <n-button size="small" type="primary" secondary @click="searchContent">
+                  {{ t('files.zeroGuide.searchContent') }}
+                </n-button>
+                <n-button size="small" secondary @click="goToView('knowledge')">
+                  {{ t('files.zeroGuide.askKb') }}
+                </n-button>
+                <n-button size="small" quaternary @click="clearSearchAndFilters">
+                  {{ t('files.zeroGuide.resetFilters') }}
+                </n-button>
+              </n-space>
+            </n-space>
+          </n-alert>
 
           <n-space v-if="total > pageSize" justify="center" style="margin-top:12px">
             <n-pagination v-model:page="page" :page-count="Math.ceil(total / pageSize)"

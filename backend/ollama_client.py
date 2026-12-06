@@ -15,6 +15,50 @@ DEFAULT_HOST = "http://127.0.0.1:11434"
 CHAT_MODELS = ["qwen2.5:7b", "qwen2.5:3b", "qwen2.5:14b", "qwen2.5:1.5b"]
 EMBED_MODEL = "bge-m3"
 
+# 索引性能档位：CPU + GPU + 内存三线协同低打扰
+# - low：小批量 + 错峰休眠（GPU 脉冲不拉满、CPU 接近 0%）+ 短 keep_alive + 用完即卸（省显存/内存）
+# - balanced：中等批量 + 短间歇
+# - fast：全速大批量
+# - 若用户显式开启 embed_cpu_only，则自动限核 num_thread = max(2, cpu_count // 4) 避免吃满 CPU 卡顿
+INDEX_PERF_PROFILES = {
+    "low": {
+        "batch": 6, "sleep_ms": 350, "img_sleep_ms": 500,
+        "embed_cpu_only": False, "unload_after_batch": True, "index_keep_alive": "2m",
+    },
+    "balanced": {
+        "batch": 16, "sleep_ms": 100, "img_sleep_ms": 150,
+        "embed_cpu_only": False, "unload_after_batch": False, "index_keep_alive": "5m",
+    },
+    "fast": {
+        "batch": 32, "sleep_ms": 0, "img_sleep_ms": 0,
+        "embed_cpu_only": False, "unload_after_batch": False, "index_keep_alive": None,
+    },
+}
+
+
+def get_index_perf_config():
+    """读取当前生效的索引性能档位及具体运行参数。"""
+    profile = (db.get_setting("index_perf_profile", "balanced") or "balanced").strip().lower()
+    if profile not in INDEX_PERF_PROFILES:
+        profile = "balanced"
+    base = dict(INDEX_PERF_PROFILES[profile])
+    cpu_override = (db.get_setting("embed_cpu_only", "") or "").strip()
+    if cpu_override in ("0", "1"):
+        base["embed_cpu_only"] = (cpu_override == "1")
+    cpu_threads = max(2, (os.cpu_count() or 4) // 4)
+    return {
+        "profile": profile,
+        "batch": base["batch"],
+        "sleep_ms": base["sleep_ms"],
+        "img_sleep_ms": base["img_sleep_ms"],
+        "embed_cpu_only": base["embed_cpu_only"],
+        "cpu_threads": cpu_threads,
+        "unload_after_batch": base["unload_after_batch"],
+        "index_keep_alive": base["index_keep_alive"],
+        "idle_only": db.get_setting("index_only_when_idle", "0") == "1",
+        "idle_seconds": int(db.get_setting("index_idle_seconds", "120") or 120),
+    }
+
 # 幂等请求重试：只对无副作用的幂等调用（embed / 非流式 chat）重试；流式对话
 # 已经吐出去的 token 无法撤回，重发会重复输出，故流式一律不重试。
 # 4xx（429 除外）是确定性失败（模型名/参数/密钥错），重试也不会成功。
@@ -434,39 +478,78 @@ class OllamaClient:
 
     # ---------- 向量化 ----------
 
-    def embed(self, texts, batch=32):
+    def embed(self, texts, batch=None, sleep_ms=None, num_gpu=None):
         """文本列表 → 向量列表。优先用 /api/embed 批量端点，失败降级逐个。
-        向量化是幂等调用，连接错误/超时/5xx/429 走 post_retry 退避重试。"""
+        向量化是幂等调用，连接错误/超时/5xx/429 走 post_retry 退避重试。
+        批大小、批次间歇与是否强制走 CPU（num_gpu=0）默认跟随索引性能档位。"""
+        cfg = get_index_perf_config()
+        if batch is None:
+            batch = cfg["batch"]
+        batch = max(1, int(batch))
+        if sleep_ms is None:
+            sleep_ms = cfg["sleep_ms"]
+        if num_gpu is None and cfg["embed_cpu_only"]:
+            num_gpu = 0
+
         s = _session_for(self.host)
         vectors = []
-        for i in range(0, len(texts), batch):
+        total = len(texts)
+        ka = cfg.get("index_keep_alive") or self._keep_alive()
+        opts = None
+        if num_gpu is not None:
+            opts = {"num_gpu": int(num_gpu)}
+            if int(num_gpu) == 0:
+                # 走纯 CPU 时显式限核（约 25% 核心），避免 llama-server 吃满全部 CPU 拖卡系统
+                opts["num_thread"] = int(cfg.get("cpu_threads") or 2)
+        for i in range(0, total, batch):
             chunk = texts[i:i + batch]
+            payload = {"model": self.embed_model(), "input": chunk,
+                       "keep_alive": ka}
+            if opts:
+                payload["options"] = dict(opts)
             try:
                 r = post_retry(
                     s.post,
                     f"{self.host}/api/embed",
-                    json={"model": self.embed_model(), "input": chunk,
-                          "keep_alive": self._keep_alive()},
+                    json=payload,
                     timeout=(5, 600),
                 )
                 vectors.extend(r.json()["embeddings"])
             except Exception:
                 for t in chunk:  # 老版本 Ollama 无 /api/embed
+                    fb_payload = {"model": self.embed_model(), "prompt": t,
+                                  "keep_alive": ka}
+                    if opts:
+                        fb_payload["options"] = dict(opts)
                     try:
                         r = post_retry(
                             s.post,
                             f"{self.host}/api/embeddings",
-                            json={"model": self.embed_model(), "prompt": t,
-                                  "keep_alive": self._keep_alive()},
+                            json=fb_payload,
                             timeout=(5, 300),
                         )
                     except requests.HTTPError as e:
                         raise requests.HTTPError(http_error_detail(e)) from e
                     vectors.append(r.json()["embedding"])
+            if sleep_ms and sleep_ms > 0 and (i + batch) < total:
+                time.sleep(sleep_ms / 1000.0)
         return vectors
 
     def embed_one(self, text):
         return self.embed([text])[0]
+
+    def unload_model(self, model_name):
+        """主动向 Ollama 请求立即卸载指定模型（keep_alive=0），释放显存与内存。"""
+        if not model_name:
+            return False
+        try:
+            s = _session_for(self.host)
+            r = s.post(f"{self.host}/api/generate",
+                       json={"model": model_name, "keep_alive": 0},
+                       timeout=(2, 10))
+            return r.status_code == 200
+        except Exception:
+            return False
 
     def preload_models(self):
         """把对话与向量模型提前载入显存/内存并保持常驻（启动后台调用）。
@@ -527,16 +610,12 @@ class OllamaClient:
             return False
         return self._match_model(model, models)
 
-    def describe_image(self, image_path, vl_model):
-        """用视觉模型生成图片中文描述 + 图中文字转录（用于图片语义搜索）。"""
+    def describe_image(self, image_path, vl_model, max_side=1024):
+        """用视觉模型生成图片中文描述 + 图中文字转录（用于图片语义搜索）。
+        入模前统一等比缩放到长边 ≤ max_side（不改原图），降低显存峰值并提速。"""
         import base64
         from backend import imgdecode
-        # HEIC/TIFF 等模型不直认，先转 JPEG；其它格式保持原样上传，避免改变既有识别质量
-        if imgdecode.needs_jpeg_transcode(image_path):
-            raw = imgdecode.jpeg_bytes(image_path)
-        else:
-            with open(image_path, "rb") as f:
-                raw = f.read()
+        raw = imgdecode.resized_jpeg_bytes(image_path, max_side=max_side)
         b64 = base64.b64encode(raw).decode("ascii")
         s = _session_for(self.host)
         r = s.post(
@@ -555,7 +634,7 @@ class OllamaClient:
                 "stream": False,
                 "think": False,
                 "options": {"temperature": 0.1, "num_predict": 300},
-                "keep_alive": self._keep_alive(),
+                "keep_alive": get_index_perf_config().get("index_keep_alive") or self._keep_alive(),
             },
             timeout=(5, 300),
         )

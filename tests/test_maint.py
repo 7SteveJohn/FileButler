@@ -49,15 +49,27 @@ def main():
         c.commit()
         c.close()
 
-        # 1. 官方 backup API：备份文件存在且是可用快照
+        # 1. 官方 backup API：备份文件存在且是可用快照（默认 .db.gz 压缩归档）
+        import gzip as _gzip
+        import sqlite3 as _s
+
+        def _open_snapshot(p):
+            if p.endswith(".gz"):
+                raw_p = p[:-3] + ".check"
+                with _gzip.open(p, "rb") as fin, open(raw_p, "wb") as fout:
+                    shutil.copyfileobj(fin, fout)
+                return _s.connect(raw_p), raw_p
+            return _s.connect(p), None
+
         db.set_setting("marker", "v1")
         p1 = db.backup_db()
         check("backup created", bool(p1) and os.path.exists(p1))
-        import sqlite3 as _s
-        chk = _s.connect(p1)
+        chk, tmp_u = _open_snapshot(p1)
         check("backup is snapshot", chk.execute(
             "SELECT value FROM settings WHERE key='marker'").fetchone()[0] == "v1")
         chk.close()
+        if tmp_u:
+            os.remove(tmp_u)
 
         # 2. 未变更跳过
         time.sleep(0.05)  # 确保 mtime 推进
@@ -66,10 +78,12 @@ def main():
         db.set_setting("marker", "v2")
         p3 = db.backup_db(only_if_changed=True)
         check("changed backup runs", bool(p3) and p3 != p1)
-        chk = _s.connect(p3)
+        chk, tmp_u = _open_snapshot(p3)
         check("changed backup has new data", chk.execute(
             "SELECT value FROM settings WHERE key='marker'").fetchone()[0] == "v2")
         chk.close()
+        if tmp_u:
+            os.remove(tmp_u)
 
         # 3. VACUUM：制造 MB 级空洞 → 压缩 → 体积明显减小且数据完好
         #    （微缩库上 vacuum 的固定开销可能反而变大，空洞要足够大才可断言）

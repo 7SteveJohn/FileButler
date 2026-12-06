@@ -3,6 +3,7 @@ import { h, ref, computed, watch, watchEffect, nextTick, onUnmounted, onMounted,
 import {
   NConfigProvider, NMessageProvider, NLayout, NLayoutSider, NLayoutContent,
   NMenu, NText, NButton, NIcon, NDropdown, NModal, NSpace, NAlert,
+  NRadioGroup, NRadioButton, NCheckbox,
   zhCN, dateZhCN, enUS, dateEnUS, darkTheme,
 } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
@@ -109,10 +110,77 @@ watch(view, (nv, ov) => {
 // ---------- 首次运行引导（标记存后端，跨重启稳定） ----------
 const themeList = Object.values(THEMES)
 const showOnboarding = ref(false)
-function finishOnboarding() {
-  showOnboarding.value = false
-  api('set_ui_state', 'onboarded', '1').catch(() => {})
+const onboardRecDir = ref('')
+const onboardUseRecDir = ref(true)
+const onboardPerf = ref('low')
+const onboardSaving = ref(false)
+
+async function loadOnboardingHints() {
+  try {
+    const dk = await api('system_disks')
+    if (dk && dk.current_on_system && dk.recommended_dir) {
+      onboardRecDir.value = dk.recommended_dir
+      onboardUseRecDir.value = true
+    }
+  } catch (e) { /* 忽略 */ }
+  try {
+    const rec = await api('recommend_model')
+    const hw = rec && rec.hardware
+    // 显存 <= 8GB 或内存 <= 16GB 默认推荐低占用档，避免首次建库卡顿
+    if (hw && (!hw.gpu || hw.vram_gb <= 8 || hw.ram_gb <= 16)) {
+      onboardPerf.value = 'low'
+    } else {
+      onboardPerf.value = 'balanced'
+    }
+  } catch (e) { /* 忽略 */ }
 }
+
+watch(showOnboarding, (v) => { if (v) loadOnboardingHints() })
+
+async function finishOnboarding() {
+  onboardSaving.value = true
+  try {
+    await api('set_index_perf_settings', onboardPerf.value).catch(() => {})
+    if (onboardRecDir.value && onboardUseRecDir.value) {
+      await api('switch_data_dir', onboardRecDir.value, false, 'copy').catch(() => {})
+    }
+    await api('set_ui_state', 'onboarded', '1').catch(() => {})
+  } finally {
+    onboardSaving.value = false
+    showOnboarding.value = false
+    loadDiskStatus()
+  }
+}
+
+// ---------- 全局磁盘水位预警横幅 ----------
+const diskBanner = ref(null)
+const clearingBannerThumbs = ref(false)
+async function loadDiskStatus() {
+  try {
+    const st = await api('disk_status')
+    if (st && (st.level === 'warn' || st.level === 'critical')) {
+      diskBanner.value = st
+    } else {
+      diskBanner.value = null
+    }
+  } catch (e) { /* 忽略 */ }
+}
+async function clearBannerThumbs() {
+  clearingBannerThumbs.value = true
+  try {
+    await api('clear_thumb_cache')
+    await loadDiskStatus()
+  } finally {
+    clearingBannerThumbs.value = false
+  }
+}
+function onGotoEvent(e) {
+  const target = e && e.detail
+  if (target && _VIEWS.includes(target)) view.value = target
+}
+window.addEventListener('fb-goto', onGotoEvent)
+onMounted(() => { loadDiskStatus() })
+onUnmounted(() => { window.removeEventListener('fb-goto', onGotoEvent) })
 
 // ---------- 自绘标题栏（frameless 窗口） ----------
 // 整条栏是 pywebview 拖拽区；logo/文字 pointer-events:none 保证 mousedown
@@ -297,6 +365,26 @@ window.__fbSendToIngest = (names) => {
           <n-layout-content content-style="height:100%;overflow:auto" style="background:transparent">
             <!-- KeepAlive 切页保留状态；入场动效由 .fb-page CSS keyframes 驱动，避免 out-in 在隐藏/遮挡 WebView2 中卡死 -->
             <div ref="scrollEl" class="fb-view-scroll">
+              <div v-if="diskBanner" style="padding:10px 18px 0">
+                <n-alert :type="diskBanner.level === 'critical' ? 'error' : 'warning'" :bordered="false" closable
+                  @close="diskBanner = null">
+                  <n-space align="center" justify="space-between" style="width:100%">
+                    <span>
+                      {{ diskBanner.level === 'critical'
+                        ? t('diskBanner.critical', { drive: diskBanner.drive, free: diskBanner.free_gb })
+                        : t('diskBanner.warn', { drive: diskBanner.drive, free: diskBanner.free_gb }) }}
+                    </span>
+                    <n-space size="small">
+                      <n-button size="tiny" type="primary" secondary @click="view = 'settings'">
+                        {{ t('diskBanner.goMigrate') }}
+                      </n-button>
+                      <n-button size="tiny" secondary :loading="clearingBannerThumbs" @click="clearBannerThumbs">
+                        {{ t('diskBanner.clearThumbs') }}
+                      </n-button>
+                    </n-space>
+                  </n-space>
+                </n-alert>
+              </div>
               <div v-if="viewError" class="fb-page" style="max-width:560px;margin:48px auto">
                 <n-alert type="warning" :title="t('common.viewError')" :bordered="false">
                   <div style="margin:6px 0 12px;font-size:12.5px;opacity:.85">{{ viewError }}</div>
@@ -326,6 +414,21 @@ window.__fbSendToIngest = (names) => {
               <n-text depth="2">· {{ t('onboarding.bullet2') }}</n-text>
               <n-text depth="2">· {{ t('onboarding.bullet3') }}</n-text>
             </n-space>
+            <n-alert v-if="onboardRecDir" type="info" :bordered="false" :title="t('onboarding.diskRecTitle')">
+              <n-checkbox v-model:checked="onboardUseRecDir">
+                {{ t('onboarding.diskRecUse', { dir: onboardRecDir }) }}
+              </n-checkbox>
+            </n-alert>
+            <div>
+              <n-text depth="3" style="font-size:12px">{{ t('onboarding.perfTitle') }}</n-text>
+              <div style="margin-top:8px">
+                <n-radio-group v-model:value="onboardPerf" size="small">
+                  <n-radio-button value="low">{{ t('onboarding.perfLow') }}</n-radio-button>
+                  <n-radio-button value="balanced">{{ t('onboarding.perfBal') }}</n-radio-button>
+                  <n-radio-button value="fast">{{ t('onboarding.perfFast') }}</n-radio-button>
+                </n-radio-group>
+              </div>
+            </div>
             <div>
               <n-text depth="3" style="font-size:12px">{{ t('onboarding.pickTheme') }}</n-text>
               <n-space :size="10" style="margin-top:8px">
@@ -346,7 +449,7 @@ window.__fbSendToIngest = (names) => {
                 </div>
               </n-space>
             </div>
-            <n-button type="primary" block @click="finishOnboarding">{{ t('onboarding.start') }}</n-button>
+            <n-button type="primary" block :loading="onboardSaving" @click="finishOnboarding">{{ t('onboarding.start') }}</n-button>
           </n-space>
         </n-modal>
       </div>

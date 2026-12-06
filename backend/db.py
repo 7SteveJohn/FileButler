@@ -1306,6 +1306,64 @@ def mark_undone(batch_id):
 
 # ---------- 向量检索 ----------
 
+VEC_F16_MAGIC = b"F16\x00"
+
+
+def encode_vec(vec):
+    """向量落盘编码：4 字节魔数头 + float16 字节流，磁盘与备份体积较 float32 减半。"""
+    import numpy as np
+    arr = np.asarray(vec, dtype=np.float16)
+    return VEC_F16_MAGIC + arr.tobytes()
+
+
+def decode_vec(blob):
+    """向量读取解码：自动识别新 float16（带 F16\\x00 头）与历史 float32，统一返回 float32 向量供 BLAS 检索。"""
+    import numpy as np
+    if not blob:
+        return None
+    if len(blob) > 4 and blob[:4] == VEC_F16_MAGIC:
+        body = blob[4:]
+        if len(body) % 2 != 0:
+            return None
+        return np.frombuffer(body, dtype=np.float16).astype(np.float32)
+    if len(blob) % 4 != 0:
+        return None
+    return np.frombuffer(blob, dtype=np.float32)
+
+
+def compress_legacy_vectors():
+    """将 chunks / img_index 中历史 float32 向量原地转为 float16 落盘，返回转换条数。"""
+    import numpy as np
+    conn = _connect()
+    converted = 0
+    try:
+        for table in ("chunks", "img_index"):
+            try:
+                rows = conn.execute(f"SELECT id, vec FROM {table} WHERE vec IS NOT NULL").fetchall()
+            except sqlite3.OperationalError:
+                continue
+            updates = []
+            for r in rows:
+                blob = r["vec"]
+                if not blob or blob[:4] == VEC_F16_MAGIC or len(blob) % 4 != 0:
+                    continue
+                arr = np.frombuffer(blob, dtype=np.float32)
+                if arr.size == 0:
+                    continue
+                updates.append((encode_vec(arr), r["id"]))
+            if updates:
+                conn.executemany(f"UPDATE {table} SET vec=? WHERE id=?", updates)
+                converted += len(updates)
+        if converted:
+            conn.commit()
+    finally:
+        _close_direct(conn)
+    if converted:
+        vec_index.invalidate()
+        img_vec_index.invalidate()
+    return converted
+
+
 class VectorIndex:
     """内存缓存全部向量（float32 归一化），余弦相似度检索。写入后调用 invalidate()。
     select_sql 需返回 (id, vec) 两列。
@@ -1344,11 +1402,8 @@ class VectorIndex:
                 return
             buckets = {}
             for r in rows:
-                blob = r["vec"]
-                if not blob or len(blob) % 4 != 0:
-                    continue
-                v = np.frombuffer(blob, dtype=np.float32)
-                if v.size == 0:
+                v = decode_vec(r["vec"])
+                if v is None or v.size == 0:
                     continue
                 buckets.setdefault(int(v.size), ([], []))[0].append(r["id"])
                 buckets[int(v.size)][1].append(v)
@@ -1647,7 +1702,6 @@ def img_keyword_search(query, k=4):
 
 
 def upsert_img(path, mtime, size, descr, vec, ocr=""):
-    import numpy as _np
     conn = get_conn()
     try:
         conn.execute(
@@ -1655,10 +1709,124 @@ def upsert_img(path, mtime, size, descr, vec, ocr=""):
             "ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime, size=excluded.size, "
             "descr=excluded.descr, ocr=excluded.ocr, vec=excluded.vec",
             (path, mtime, size, descr, ocr,
-             _np.asarray(vec, dtype=_np.float32).tobytes() if vec is not None else None))
+             encode_vec(vec) if vec is not None else None))
         conn.commit()
     finally:
         conn.close()
+
+
+# ---------- 磁盘水位与智能选盘 ----------
+
+DISK_WARN_DEFAULT_GB = 10.0
+DISK_CRITICAL_DEFAULT_GB = 3.0
+
+
+def _system_drive_letter():
+    sd = os.environ.get("SystemDrive", "C:").rstrip("\\/").upper()
+    return sd[0] if sd else "C"
+
+
+def disk_watermark_status(path=None):
+    """检测数据目录所在磁盘的剩余空间与水位状态（ok / warn / critical）。"""
+    import shutil as _shutil
+    target = os.path.abspath(path or get_data_dir())
+    check_path = target
+    while check_path and not os.path.exists(check_path):
+        parent = os.path.dirname(check_path)
+        if parent == check_path:
+            break
+        check_path = parent
+    try:
+        usage = _shutil.disk_usage(check_path or ".")
+        total, free = int(usage.total), int(usage.free)
+    except OSError:
+        total, free = 0, 0
+    free_gb = round(free / (1024 ** 3), 2) if free else 0.0
+    try:
+        warn_gb = float(get_setting("disk_warn_gb", str(DISK_WARN_DEFAULT_GB)) or DISK_WARN_DEFAULT_GB)
+    except (TypeError, ValueError):
+        warn_gb = DISK_WARN_DEFAULT_GB
+    try:
+        crit_gb = float(get_setting("disk_critical_gb", str(DISK_CRITICAL_DEFAULT_GB)) or DISK_CRITICAL_DEFAULT_GB)
+    except (TypeError, ValueError):
+        crit_gb = DISK_CRITICAL_DEFAULT_GB
+    warn_gb = max(1.0, warn_gb)
+    crit_gb = max(0.5, min(crit_gb, warn_gb))
+    drive = os.path.splitdrive(target)[0].upper()
+    letter = drive[0] if drive else ""
+    if total > 0 and free_gb < crit_gb:
+        level = "critical"
+    elif total > 0 and free_gb < warn_gb:
+        level = "warn"
+    else:
+        level = "ok"
+    return {
+        "path": target,
+        "drive": drive,
+        "total": total,
+        "free": free,
+        "free_gb": free_gb,
+        "warn_gb": warn_gb,
+        "critical_gb": crit_gb,
+        "level": level,
+        "is_system_drive": bool(letter and letter == _system_drive_letter()),
+    }
+
+
+def is_disk_critical(path=None):
+    """数据盘是否已跌破熔断红线。"""
+    return disk_watermark_status(path).get("level") == "critical"
+
+
+def list_fixed_disks():
+    """枚举本机固定磁盘并给出非系统盘的推荐数据目录。"""
+    import shutil as _shutil
+    import string as _string
+    import sys as _sys
+    sys_letter = _system_drive_letter()
+    disks = []
+    get_drive_type = None
+    if _sys.platform == "win32":
+        try:
+            import ctypes as _ctypes
+            get_drive_type = _ctypes.windll.kernel32.GetDriveTypeW
+        except Exception:
+            get_drive_type = None
+    for letter in _string.ascii_uppercase:
+        root = f"{letter}:\\"
+        if not os.path.isdir(root):
+            continue
+        if get_drive_type is not None:
+            try:
+                if int(get_drive_type(root)) != 3:  # DRIVE_FIXED = 3
+                    continue
+            except Exception:
+                continue
+        try:
+            u = _shutil.disk_usage(root)
+        except OSError:
+            continue
+        disks.append({
+            "letter": letter,
+            "drive": f"{letter}:",
+            "root": root,
+            "total": int(u.total),
+            "free": int(u.free),
+            "free_gb": round(u.free / (1024 ** 3), 1),
+            "total_gb": round(u.total / (1024 ** 3), 1),
+            "is_system": letter == sys_letter,
+        })
+    non_sys = [d for d in disks if not d["is_system"] and d["free_gb"] >= 20.0]
+    recommended_dir = ""
+    if non_sys:
+        best = max(non_sys, key=lambda d: d["free"])
+        recommended_dir = f"{best['letter']}:\\FileButlerData"
+    return {
+        "disks": disks,
+        "current_dir": get_data_dir(),
+        "current_on_system": disk_watermark_status().get("is_system_drive", False),
+        "recommended_dir": recommended_dir,
+    }
 
 
 # ---------- 数据库备份 ----------
@@ -1672,15 +1840,17 @@ def backup_dir():
     return os.path.join(get_data_dir(), "backups")
 
 
-def backup_db(only_if_changed=False):
+def backup_db(only_if_changed=False, compress=True):
     """在线备份到 backups/（官方 sqlite3 backup API：活库/WAL 下安全，
     见 docs.python.org sqlite3.Connection.backup），保留最近 BACKUP_KEEP 份
     且总占用不超过 BACKUP_MAX_TOTAL（至少留最新一份）。
-    only_if_changed=True 且库自上次备份后无写入（主文件+WAL 的 size/mtime
-    均未变）时跳过，返回 None——避免退出时每天无谓复制大库。
-    变更标记存在备份目录的独立文件里（存库内会因写入标记本身改变库而失效）。"""
-    import re as _re
+    compress=True（默认）会将快照流式压缩为 .db.gz（节省约 60%~75% 空间）。
+    数据盘跌破熔断红线（is_disk_critical）时自动跳过备份返回 None。"""
+    import gzip as _gzip
+    import shutil as _shutil
     import time as _time
+    if is_disk_critical():
+        return None
     if only_if_changed:
         sig_file = _backup_sig_file()
         try:
@@ -1693,10 +1863,11 @@ def backup_db(only_if_changed=False):
     bdir = backup_dir()
     os.makedirs(bdir, exist_ok=True)
     stamp = _time.strftime("%Y%m%d-%H%M%S")
+    ext = ".db.gz" if compress else ".db"
     n = 0
     while True:
         suffix = f"-{n}" if n else ""
-        dst = os.path.join(bdir, f"filebutler-{stamp}{suffix}.db")
+        dst = os.path.join(bdir, f"filebutler-{stamp}{suffix}{ext}")
         if not os.path.exists(dst):
             break
         n += 1
@@ -1721,7 +1892,28 @@ def backup_db(only_if_changed=False):
         except Exception:
             pass
         _close_direct(src)
-    os.replace(tmp, dst)
+    if compress:
+        gz_tmp = dst + ".gztmp"
+        try:
+            with open(tmp, "rb") as f_in, _gzip.open(gz_tmp, "wb", compresslevel=6) as f_out:
+                _shutil.copyfileobj(f_in, f_out, length=1024 * 1024)
+            os.replace(gz_tmp, dst)
+        except Exception:
+            for p in (gz_tmp, tmp):
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except OSError:
+                    pass
+            raise
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+    else:
+        os.replace(tmp, dst)
     try:
         with open(_backup_sig_file(), "w", encoding="utf-8") as f:
             f.write(_db_change_sig())
@@ -1735,16 +1927,14 @@ def backup_db(only_if_changed=False):
 def rotate_backups(bdir=None):
     """按「份数 + 总体积」双预算轮转备份，返回保留下来的文件名列表。
 
-    只按份数保留的话，磁盘占用会随库大小线性膨胀——838MB 的库配 BACKUP_KEEP=5
-    就是静默的 4.2GB（本机实测就是这么堆出来的）。所以再套一层体积预算；
-    但无论如何都至少留下最新一份，否则等于把唯一的备份也删了。
+    同时兼容历史 .db 与新压缩 .db.gz 备份。
     """
     import re as _re
     bdir = bdir or backup_dir()
     if not os.path.isdir(bdir):
         return []
     backups = sorted(f for f in os.listdir(bdir)
-                     if _re.fullmatch(r"filebutler-\d{8}-\d{6}(-\d+)?\.db", f))
+                     if _re.fullmatch(r"filebutler-\d{8}-\d{6}(-\d+)?\.db(\.gz)?", f))
     kept, kept_bytes = [], 0
     for i, name in enumerate(reversed(backups)):      # 升序列表，倒着走 = 新→旧
         path = os.path.join(bdir, name)
@@ -1849,20 +2039,19 @@ def list_backups():
     bdir = backup_dir()
     if not os.path.isdir(bdir):
         return []
-    # 清理被中断的备份残留（写一半的 .tmp；留 1 小时缓冲防误删正在写的）
+    # 清理被中断的备份残留（写一半的 .tmp / .gztmp；留 1 小时缓冲防误删正在写的）
     import time as _tn
     for f in os.listdir(bdir):
-        if f.endswith(".db.tmp"):
+        if f.endswith((".db.tmp", ".db.gz.tmp", ".db.gz.gztmp")):
             p = os.path.join(bdir, f)
             try:
                 if _tn.time() - os.path.getmtime(p) > 3600:
                     os.remove(p)
             except OSError:
                 pass
-    import time as _t
     out = []
     for f in sorted(os.listdir(bdir), reverse=True):
-        if f.startswith("filebutler-") and f.endswith(".db"):
+        if f.startswith("filebutler-") and (f.endswith(".db") or f.endswith(".db.gz")):
             p = os.path.join(bdir, f)
             try:
                 out.append({"file": f, "path": p,
@@ -1891,11 +2080,19 @@ def restore_backup(backup_path):
             conn.commit()
         finally:
             _close_direct(conn)
-        import time as _t
         safety = DB_PATH + ".pre-restore"
         shutil.copy2(DB_PATH, safety)
+        raw_src_path = backup_path
+        tmp_unzipped = None
+        import zlib as _zlib
         try:
-            src = sqlite3.connect(backup_path)
+            if backup_path.lower().endswith(".gz"):
+                import gzip as _gzip
+                tmp_unzipped = DB_PATH + ".restore-tmp"
+                with _gzip.open(backup_path, "rb") as fin, open(tmp_unzipped, "wb") as fout:
+                    shutil.copyfileobj(fin, fout, length=1024 * 1024)
+                raw_src_path = tmp_unzipped
+            src = sqlite3.connect(raw_src_path)
             try:
                 dst = _connect()
                 try:
@@ -1904,7 +2101,7 @@ def restore_backup(backup_path):
                     _close_direct(dst)
             finally:
                 src.close()
-        except (sqlite3.Error, OSError) as e:
+        except (sqlite3.Error, OSError, EOFError, _zlib.error) as e:
             # 单步 backup 失败时目标库可能处于中间态，尽力把安全副本滚回去
             try:
                 shutil.copy2(safety, DB_PATH)
@@ -1912,6 +2109,12 @@ def restore_backup(backup_path):
                 pass
             return {"ok": False,
                     "error": f"恢复失败，已回滚（安全副本：{os.path.basename(safety)}）：{e}"}
+        finally:
+            if tmp_unzipped and os.path.exists(tmp_unzipped):
+                try:
+                    os.remove(tmp_unzipped)
+                except OSError:
+                    pass
         vec_index.invalidate()
         img_vec_index.invalidate()
         fact_vec_index.invalidate()

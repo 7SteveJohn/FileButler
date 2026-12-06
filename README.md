@@ -41,7 +41,7 @@ Search, preview, organizing and deduplication **do not depend on AI** — they k
 
 ## Quick start
 
-1. Grab `FileButler-Setup-1.5.0.exe` from [Releases](https://github.com/7SteveJohn/FileButler/releases/latest) (~61 MB) and run it — **no administrator rights needed**, it installs into your user profile
+1. Grab `FileButler-Setup-1.5.5.exe` from [Releases](https://github.com/7SteveJohn/FileButler/releases/latest) (~61 MB) and run it — **no administrator rights needed**, it installs into your user profile
 2. On first launch it scans your user folders — Desktop / Documents / Downloads / Pictures / Videos / Music — and you can search within seconds
 3. Want Q&A and semantic search? Install [Ollama](https://ollama.com); the settings page recommends models for your GPU and downloads them in one click (`qwen3` family plus the `bge-m3` embedding model)
 4. Already running LM Studio or a cloud API? Switch the backend in Settings — Ollama is optional
@@ -65,7 +65,7 @@ Search, preview, organizing and deduplication **do not depend on AI** — they k
 
 ### 🔍 Finding files — more than filename matching
 
-- **Automatic cataloging (Everything-style, read-only)**: scans your user folders — Desktop / Documents / Downloads / Pictures / Videos / Music — on startup, watches for changes in the background, new files become searchable within seconds
+- **Automatic cataloging (read-only)**: scans your user folders — Desktop / Documents / Downloads / Pictures / Videos / Music — on startup, watches for changes in the background, new files become searchable within seconds
 - **Search syntax**: `ext:pdf`, `size:>100mb`, `dm:week`, `path:Desktop`, `path:"D:\Project Files"`, `cat:图片`, freely combined with keywords — `path:` matches the real on-disk path (wrap paths containing spaces in quotes; Windows user folders are literally named `Desktop`, and unlike `dm:`/`cat:` it takes no translated values). Long tokens go through an FTS5 full-text index, with pinyin and pinyin-initials matching for Chinese filenames (`baogao`, `bg` → 报告), sortable by relevance. Date keywords accept English (`today` / `week` / `month` / `year`) or Chinese (`本周` / `本月`); `cat:` values are the backend's fixed Chinese labels (`图片`, `文档`, …) in either UI language — the category tags shown in the list are display-only translations
 - **Real capture dates for photos**: date filters prefer EXIF capture time, so copying or reorganizing files never scrambles a photo timeline; files without EXIF fall back to modified time. iPhone HEIC works too — thumbnails, full-size preview, capture date and similar-image detection
 - **Natural-language search**: "that quote from last month" resolves through a local vector index (requires Ollama)
@@ -98,6 +98,9 @@ Search, preview, organizing and deduplication **do not depend on AI** — they k
 - **Model management**: detects RAM and VRAM, recommends a suitable model, shows installed models with disk usage, one-click download and delete (with confirmation)
 - **Tray resident + global hotkey**: closing the window minimizes to tray; the global hotkey is opt-in (default combo `Alt+Space`, changeable in Settings); optional launch at login
 - **Dark mode**: follow the system or set it manually
+- **Low-impact background indexing**: Low / Balanced / Fast performance profiles (staggered batching, ≤1024px pre-scaling for vision models, short keep-alive & auto-unload after batch, optional idle-only scheduling, and one-click stop for image backfill)
+- **Smart storage protection & slimming**: recommends a non-system drive on first launch; 10 GB warning / 3 GB auto-pause watermark protection; `float16` on-disk vector storage (with `float32` in-memory BLAS search), `.db.gz` compressed backups, and configurable LRU thumbnail cache
+- **Layered settings & smoother updates**: collapsible Advanced Settings section; silent in-app upgrades auto-relaunch the new version, with automatic mirror fallback and strict SHA-256 verification
 - **Relocatable data directory**: move the database and caches anywhere through a pointer file with integrity checks
 - **Database backups**: automatic daily backup on exit, five kept; manual backup / restore / vacuum from Settings
 - **Config import and export**: move your settings to another machine without reconfiguring

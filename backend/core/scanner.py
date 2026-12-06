@@ -72,6 +72,19 @@ def _is_reparse(entry):
         return False
 
 
+# Windows 保留设备名（Python 3.12+ 对 D:\...\nul 调 relpath 会抛 mount 错误）
+_WIN_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
+def _is_win_reserved(name):
+    stem = os.path.splitext(name or "")[0].lower()
+    return stem in _WIN_RESERVED_NAMES
+
+
 def _iter_files(root, excludes, budget):
     """os.scandir 递归生成文件信息。Windows 上 DirEntry.stat 的元数据随目录
     枚举免费返回（PEP 471），避免 os.walk + os.stat 的逐文件二次系统调用。
@@ -87,6 +100,8 @@ def _iter_files(root, excludes, budget):
             return
         if _is_reparse(entry):
             continue
+        if _is_win_reserved(entry.name):
+            continue
         try:
             if entry.is_dir(follow_symlinks=False):
                 dirs.append(entry)
@@ -95,6 +110,10 @@ def _iter_files(root, excludes, budget):
         except OSError:
             continue
         ext = os.path.splitext(entry.name)[1].lstrip(".").lower()
+        try:
+            rel = os.path.relpath(entry.path, root)
+        except ValueError:
+            rel = entry.name
         budget[0] -= 1
         yield {
             "path": entry.path,
@@ -102,7 +121,7 @@ def _iter_files(root, excludes, budget):
             "ext": ext,
             "size": st.st_size,
             "mtime": st.st_mtime,
-            "rel": os.path.relpath(entry.path, root),
+            "rel": rel,
         }
     for d in dirs:
         if budget[0] <= 0:

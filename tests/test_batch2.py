@@ -2,7 +2,12 @@
 import os
 import shutil
 import sys
+import tempfile
 import time
+
+# 强制隔离 APPDATA 沙盒：避免单跑 test_batch2.py 时误连并污染本机真实用户数据库
+_SANDBOX = tempfile.mkdtemp(prefix="fb_batch2_")
+os.environ["APPDATA"] = _SANDBOX
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -35,9 +40,11 @@ def main():
             fileindex.remove_root(r["id"])
             shutil.rmtree(r["path"], ignore_errors=True)
 
-    # 构造测试根目录
+    # 构造测试根目录（先清掉上一次中途失败可能残留的专用子目录，不动 .test_tmp 下其他套件目录）
     root = os.path.join(BASE, "fb_b2_root")
-    os.makedirs(root, exist_ok=True)   # 上一次中途失败会留下目录，不该让整轮跑不起来
+    shutil.rmtree(root, ignore_errors=True)
+    shutil.rmtree(os.path.join(BASE, "fb_b2_rename"), ignore_errors=True)
+    os.makedirs(root, exist_ok=True)
     now = time.time()
     specs = [
         ("项目计划书.pdf", b"%PDF-1.4 " + b"p" * 5000, "文档"),
@@ -177,11 +184,21 @@ def main():
     db.set_setting("backup_test_marker", "after-backup")
     r = db.list_backups()
     check("backup listed", len(r) >= 1)
-    # 备份内容应是备份时刻快照
+    # 备份内容应是备份时刻快照（兼容 .db 与压缩 .db.gz）
+    import gzip
     import sqlite3
-    bk = sqlite3.connect(path)
+    raw_bk = path
+    tmp_bk = None
+    if path.endswith(".gz"):
+        tmp_bk = path[:-3] + ".check"
+        with gzip.open(path, "rb") as fin, open(tmp_bk, "wb") as fout:
+            shutil.copyfileobj(fin, fout)
+        raw_bk = tmp_bk
+    bk = sqlite3.connect(raw_bk)
     v = bk.execute("SELECT value FROM settings WHERE key='backup_test_marker'").fetchone()
     bk.close()
+    if tmp_bk and os.path.exists(tmp_bk):
+        os.remove(tmp_bk)
     check("backup is snapshot", v and v[0] == "before-backup", str(v))
     db.set_setting("backup_test_marker", "")
 
@@ -204,11 +221,13 @@ def main():
     # ---------- 清理 ----------
     rid = next(r["id"] for r in fileindex.list_roots(False) if r["path"] == root)
     fileindex.remove_root(rid)
-    shutil.rmtree(BASE, ignore_errors=True)
-    # 清理测试期间的待清理目录
+    shutil.rmtree(root, ignore_errors=True)
+    shutil.rmtree(os.path.join(BASE, "fb_b2_rename"), ignore_errors=True)
+    # 清理测试期间的待清理目录与隔离沙盒
     trash = cleanup.cleanup_dir()
     if os.path.isdir(trash):
         shutil.rmtree(trash, ignore_errors=True)
+    shutil.rmtree(_SANDBOX, ignore_errors=True)
 
     print(f"\n{'ALL PASS' if FAIL == 0 else 'FAILURES: ' + str(FAIL)} ({PASS} passed, {FAIL} failed)")
     return 1 if FAIL else 0

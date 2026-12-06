@@ -193,6 +193,7 @@ class Api:
         self._hide_to_tray_handler = None  # main.py 注入：隐藏到托盘
         self._win_maximized = False  # 最大化状态（由 pywebview 事件维护）
         self._scan_stop = threading.Event()  # 恢复备份/搬迁前叫停全量扫描
+        self._img_desc_stop = threading.Event()  # 随时停止后台图片语义描述
         self._scan_thread = None     # 在飞的全量扫描线程（配合 _scan_stop 等它退出）
         self._quit_handler = None    # main.py 注入：退出应用（自动更新装完后用）
         self._hotkey_handler = None  # main.py 注入：Win32 全局热键控制器 apply(enabled, combo)
@@ -594,9 +595,11 @@ class Api:
         return {"started": True}
 
     def describe_backlog(self):
-        """为全部未描述图片生成语义描述（后台，进度走事件）。"""
+        """为全部未描述图片生成语义描述（后台，进度走事件，支持 stop_img_describe 随时中止）。"""
+        self._img_desc_stop.clear()
 
         def worker():
+            self._lower_thread_priority()
             try:
                 paths = imgsearch.pending_images()
                 if not paths:
@@ -607,13 +610,18 @@ class Api:
                 def cb(i, n, name):
                     self._emit("img_desc_progress", {"i": i, "n": n, "name": name})
 
-                result = imgsearch.describe_files(paths, cb)
+                result = imgsearch.describe_files(paths, cb, cancel=self._img_desc_stop)
                 self._emit("img_desc_done", result)
             except Exception as e:
                 self._emit("img_desc_error", str(e))
 
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=worker, daemon=True, name="fb-img-desc").start()
         return {"started": True}
+
+    def stop_img_describe(self):
+        """停止正在运行的图片语义描述（处理完当前张立即安全退出并卸载视觉模型）。"""
+        self._img_desc_stop.set()
+        return {"ok": True}
 
     def rescan_library(self, after=None):
         """后台全量扫描（启动时与手动刷新时调用）。after: 扫描完成后的回调。"""
@@ -1679,6 +1687,131 @@ class Api:
 
     # 默认更新源：本仓库的 GitHub Releases 最新版（设置项可覆盖成自建镜像）
     DEFAULT_UPDATE_URL = "https://api.github.com/repos/7SteveJohn/FileButler/releases/latest"
+    # 国内下载源加速前缀（仅用于 github.com 安装包资产，所有下载均强制校验 SHA-256）
+    DEFAULT_UPDATE_MIRRORS = (
+        "https://ghfast.top/",
+        "https://gh-proxy.com/",
+    )
+
+    @classmethod
+    def _update_candidate_urls(cls, url, mode="auto", custom_prefix=""):
+        """根据下载源模式生成候选下载 URL 列表。
+
+        只对 https://github.com/ 链接拼接加速前缀；本地/自建源直接返回原 URL。
+        """
+        url = str(url or "").strip()
+        if not url:
+            return []
+        mode = str(mode or "auto").strip().lower()
+        if mode not in ("auto", "direct", "mirror"):
+            mode = "auto"
+        is_gh = url.lower().startswith("https://github.com/")
+        if mode == "direct" or not is_gh:
+            return [url]
+        prefixes = []
+        cp = str(custom_prefix or "").strip()
+        if cp:
+            if not cp.endswith("/"):
+                cp += "/"
+            prefixes.append(cp)
+        for p in cls.DEFAULT_UPDATE_MIRRORS:
+            if p not in prefixes:
+                prefixes.append(p)
+        mirrors = [p + url for p in prefixes]
+        return (mirrors + [url]) if mode == "mirror" else ([url] + mirrors)
+
+    def get_update_settings(self):
+        """读取更新源配置：下载模式（auto/mirror/direct）、自定义镜像前缀与检查地址。"""
+        mode = db.get_setting("update_mirror_mode", "auto") or "auto"
+        if mode not in ("auto", "direct", "mirror"):
+            mode = "auto"
+        return {
+            "mode": mode,
+            "mirror_prefix": db.get_setting("update_mirror_prefix", "") or "",
+            "check_url": db.get_setting("update_check_url", "") or "",
+        }
+
+    def get_index_perf_settings(self):
+        """读取索引性能档位、bge-m3 仅用 CPU 开关与空闲调度配置。"""
+        from backend.ollama_client import get_index_perf_config
+        return get_index_perf_config()
+
+    def set_index_perf_settings(self, profile=None, embed_cpu_only=None,
+                                idle_only=None, idle_seconds=None):
+        """保存索引性能档位与空闲调度配置。"""
+        from backend.ollama_client import INDEX_PERF_PROFILES, get_index_perf_config
+        if profile is not None:
+            p = str(profile).strip().lower()
+            if p not in INDEX_PERF_PROFILES:
+                return {"ok": False, "error": "无效的性能档位"}
+            db.set_setting("index_perf_profile", p)
+            # 切换档位时若未同时显式指定 embed_cpu_only，则清空覆盖项使其跟随新档位
+            if embed_cpu_only is None:
+                db.set_setting("embed_cpu_only", "")
+        if embed_cpu_only is not None:
+            db.set_setting("embed_cpu_only", "1" if embed_cpu_only else "0")
+        if idle_only is not None:
+            db.set_setting("index_only_when_idle", "1" if idle_only else "0")
+        if idle_seconds is not None:
+            try:
+                sec = max(15, min(3600, int(idle_seconds)))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "空闲等待秒数无效"}
+            db.set_setting("index_idle_seconds", str(sec))
+        return {"ok": True, **get_index_perf_config()}
+
+    def system_disks(self):
+        """枚举本机固定盘符并给出非系统盘的推荐数据目录。"""
+        return db.list_fixed_disks()
+
+    def disk_status(self):
+        """返回数据盘水位状态及缩略图缓存体积统计；水位预警时自动触发一次缩略图缓存修剪。"""
+        from backend import thumbserver
+        st = db.disk_watermark_status()
+        if st.get("level") in ("warn", "critical"):
+            try:
+                thumbserver._run_cleanup()
+            except Exception:
+                pass
+        st["thumb_cache"] = thumbserver.cache_stats()
+        return st
+
+    def compress_vectors(self):
+        """将历史 float32 向量原地转为 float16 落盘以释放数据库空间。"""
+        n = db.compress_legacy_vectors()
+        return {"ok": True, "converted": n}
+
+    def get_thumb_cache_settings(self):
+        from backend import thumbserver
+        return thumbserver.cache_stats()
+
+    def set_thumb_cache_settings(self, max_mb):
+        from backend import thumbserver
+        try:
+            mb = max(64, min(4096, int(max_mb)))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "无效的缓存上限"}
+        db.set_setting("thumb_cache_max_mb", str(mb))
+        thumbserver._run_cleanup()
+        return {"ok": True, **thumbserver.cache_stats()}
+
+    def clear_thumb_cache(self):
+        from backend import thumbserver
+        freed = thumbserver.clear_cache()
+        return {"ok": True, "freed_bytes": freed, **thumbserver.cache_stats()}
+
+    def set_update_settings(self, mode=None, mirror_prefix=None, check_url=None):
+        """保存更新源配置。"""
+        if mode is not None:
+            m = str(mode).strip().lower()
+            if m not in ("auto", "direct", "mirror"):
+                return {"ok": False, "error": "无效的下载源模式"}
+            db.set_setting("update_mirror_mode", m)
+        if mirror_prefix is not None:
+            db.set_setting("update_mirror_prefix", str(mirror_prefix).strip())
+        if check_url is not None:
+            db.set_setting("update_check_url", str(check_url).strip())
+        return {"ok": True, **self.get_update_settings()}
 
     @staticmethod
     def _parse_release(data, current):
@@ -1837,37 +1970,72 @@ class Api:
             name = os.path.basename(url.split("?")[0]) or "FileButler-Setup.exe"
             dest = os.path.join(self.UPDATE_DIR, name)
             part = dest + ".part"
-            h = hashlib.sha256()
-            self._emit("update_progress", {"pct": 0, "done": 0, "total": 0})
-            req = _url.Request(url, headers={"User-Agent": "FileButler/" + ver})
-            with _url.urlopen(req, timeout=30) as resp, open(part, "wb") as f:
-                total = int(resp.headers.get("Content-Length") or 0)
-                done = 0
-                last = 0.0
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    h.update(chunk)
-                    done += len(chunk)
-                    now = time.time()
-                    if now - last > 0.25:
-                        last = now
-                        self._emit("update_progress", {
-                            "pct": int(done * 100 / total) if total else 0,
-                            "done": done, "total": total})
-            if digest.lower().startswith("sha256:"):
-                want = digest.split(":", 1)[1].strip().lower()
-                if h.hexdigest().lower() != want:
-                    os.remove(part)
-                    part = None
-                    self._emit("update_error", "安装包校验失败（SHA-256 不匹配），已丢弃")
-                    return
-            os.replace(part, dest)
-            part = None
-            self._emit("update_done", {"path": dest, "version": version,
-                                       "rollback": bool(rollback)})
+            mode = db.get_setting("update_mirror_mode", "auto") or "auto"
+            custom_prefix = db.get_setting("update_mirror_prefix", "") or ""
+            candidates = self._update_candidate_urls(url, mode=mode, custom_prefix=custom_prefix)
+            last_err = None
+            digest_failed = False
+
+            for idx, cand_url in enumerate(candidates):
+                h = hashlib.sha256()
+                self._emit("update_progress", {"pct": 0, "done": 0, "total": 0,
+                                               "mirror": cand_url != url})
+                try:
+                    req = _url.Request(cand_url, headers={"User-Agent": "FileButler/" + ver})
+                    with _url.urlopen(req, timeout=30) as resp, open(part, "wb") as f:
+                        total = int(resp.headers.get("Content-Length") or 0)
+                        done = 0
+                        last = 0.0
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            h.update(chunk)
+                            done += len(chunk)
+                            now = time.time()
+                            if now - last > 0.25:
+                                last = now
+                                self._emit("update_progress", {
+                                    "pct": int(done * 100 / total) if total else 0,
+                                    "done": done, "total": total,
+                                    "mirror": cand_url != url})
+                except Exception as e:
+                    last_err = e
+                    if os.path.exists(part):
+                        try:
+                            os.remove(part)
+                        except OSError:
+                            pass
+                    continue
+
+                if digest.lower().startswith("sha256:"):
+                    want = digest.split(":", 1)[1].strip().lower()
+                    if h.hexdigest().lower() != want:
+                        digest_failed = True
+                        if os.path.exists(part):
+                            try:
+                                os.remove(part)
+                            except OSError:
+                                pass
+                        # 若还有后续候选源（例如镜像损坏但直连未试），继续尝试下一源
+                        if idx + 1 < len(candidates):
+                            continue
+                        part = None
+                        self._emit("update_error", "安装包校验失败（SHA-256 不匹配），已丢弃")
+                        return
+
+                os.replace(part, dest)
+                part = None
+                self._emit("update_done", {"path": dest, "version": version,
+                                           "rollback": bool(rollback),
+                                           "mirror": cand_url != url})
+                return
+
+            if digest_failed:
+                self._emit("update_error", "安装包校验失败（SHA-256 不匹配），已丢弃")
+            else:
+                self._emit("update_error", f"下载失败：{last_err or '所有更新源均不可用'}")
         except Exception as e:
             if part and os.path.exists(part):
                 try:
@@ -1899,7 +2067,7 @@ class Api:
             return {"ok": False, "error": "当前是免安装版本，请到 Releases 页手动下载新版"}
         try:
             subprocess.Popen([path, "/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART",
-                              "/DIR=" + app_dir], close_fds=True)
+                              "/LAUNCHAFTER=1", "/DIR=" + app_dir], close_fds=True)
         except Exception as e:
             return {"ok": False, "error": f"无法启动安装器：{e}"}
 
@@ -2506,6 +2674,10 @@ class Api:
                 # 用 \\ 分隔 _dir 与 dirs key 格式一致
                 cur = cur.setdefault(p, {"_dir": "\\".join(parts[:i + 1]),
                                          "_children": {}})["_children"]
+        def _nat_key(name):
+            return [int(tok) if tok.isdigit() else tok.lower()
+                    for tok in _re.split(r"(\d+)", name or "")]
+
         def _to_list(node):
             out = []
             for name, sub in node.items():
@@ -2520,7 +2692,7 @@ class Api:
                          "size": sum(c["size"] for c in children)}
                 out.append({"name": name, "path": full, "files": e["files"],
                             "size": e["size"], "children": children})
-            out.sort(key=lambda x: -x["files"])
+            out.sort(key=lambda x: _nat_key(x["name"]))
             return out
         # 只保留前 500 个目录，避免树过大
         tree = _to_list(nodes)
@@ -3046,6 +3218,10 @@ class Api:
     def backup_now(self):
         try:
             path = db.backup_db()
+            if not path:
+                ds = db.disk_watermark_status()
+                return {"ok": False,
+                        "error": f"数据盘剩余空间不足（仅剩 {ds['free_gb']} GB），已暂停备份"}
             return {"ok": True, "path": path}
         except Exception as e:
             return {"ok": False, "error": str(e)}

@@ -85,3 +85,30 @@ def jpeg_bytes(path, max_side=2000, quality=88):
         buf = io.BytesIO()
         im.save(buf, "JPEG", quality=quality)
         return buf.getvalue()
+
+
+def resized_jpeg_bytes(path, max_side=1024, quality=85):
+    """为视觉模型准备入模图片字节：不修改原图，长边超限时等比缩放到 ≤ max_side。
+
+    若原图已是 JPEG/PNG 且长边 ≤ max_side 且无需 EXIF 旋转，直接返回原字节；
+    其余情况按 EXIF 矫正并缩放为内存 JPEG，显著降低视觉模型显存/内存峰值。
+    """
+    _register()
+    from PIL import Image, ImageOps
+    ext = os.path.splitext(path)[1].lstrip(".").lower()
+    with Image.open(path) as im:
+        w, h = im.size
+        orient = 1
+        try:
+            orient = int(im.getexif().get(274, 1) or 1)
+        except Exception:
+            orient = 1
+        if ext in ("jpg", "jpeg", "png") and max(w, h) <= max_side and orient == 1:
+            with open(path, "rb") as f:
+                return f.read()
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        if max(im.size) > max_side:
+            im.thumbnail((max_side, max_side), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=quality)
+        return buf.getvalue()
