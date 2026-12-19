@@ -186,9 +186,12 @@ mod tests {
             elapsed.as_secs_f64() * 1000.0,
             elapsed.as_secs_f64()
         );
+        // debug 模式（含共享 CPU 的 CI runner）放宽至 500ms，release 仍保持 < 100ms 性能红线
+        let limit_ms: u128 = if cfg!(debug_assertions) { 500 } else { 100 };
         assert!(
-            elapsed.as_millis() < 100,
-            "1000 次解析耗时应 < 100ms，实际 {:?}",
+            elapsed.as_millis() < limit_ms,
+            "1000 次解析耗时应 < {}ms，实际 {:?}",
+            limit_ms,
             elapsed
         );
     }
