@@ -37,26 +37,91 @@ def add_folder(path, source="manual"):
         conn.close()
 
 
+# 知识库收录降噪：永久排除系统元数据、隐藏文件与软件配置/日志文件
+KB_NOISE_NAMES = frozenset({
+    "desktop.ini", "thumbs.db", "ehthumbs.db", ".ds_store", "ntuser.dat",
+})
+KB_NOISE_EXTS = frozenset({"ini", "cfg", "conf", "log", "tmp", "bak"})
+
+
+def is_kb_noise_file(path):
+    """判定是否为不应进入个人知识库的系统元数据、隐藏文件或软件配置/日志噪声。"""
+    if not path:
+        return True
+    base = os.path.basename(path)
+    low = base.lower()
+    if low in KB_NOISE_NAMES or low.startswith(".") or low.startswith("~$"):
+        return True
+    ext = os.path.splitext(low)[1].lstrip(".")
+    if ext in KB_NOISE_EXTS:
+        return True
+    # 跳过位于隐藏目录（.git / .vscode / .idea 等）下的文件
+    norm = os.path.abspath(path)
+    _drive, tail = os.path.splitdrive(norm)
+    parts = [p for p in tail.replace("/", "\\").split("\\") if p]
+    for parent in parts[:-1]:
+        if parent.startswith("."):
+            return True
+    return False
+
+
 def sync_auto_folders():
-    """监控根目录 ↔ auto 知识库文件夹同步：新根目录建 auto 文件夹，已删根目录移除其 auto 文件夹。
-    返回 (added_paths, removed_paths)。"""
-    from backend import fileindex
-    roots = fileindex.list_roots()
+    """知识源完全由用户手动添加管理，不再自动向知识库塞入任何系统目录（如 Pictures/Documents）。
+
+    保留此接口供历史调用兼容，固定返回 ([], [])。"""
+    return [], []
+
+
+def purge_legacy_auto_and_noise():
+    """v2.0 升级一次性幂等清污：移除旧版自动塞入的 source='auto' 系统目录及历史噪音条目。
+
+    仅清除 source='auto' 目录与命中 is_kb_noise_file() 的垃圾文件（desktop.ini / 隐藏文件 / .log 等），
+    100% 保留用户手动添加的 source='manual' 知识源与正常文档。
+    """
+    if db.get_setting("kb_v2_legacy_cleaned", "") == "1":
+        return {"skipped": True, "removed_folders": 0, "removed_files": 0}
+
+    removed_folders = 0
+    removed_files = 0
     conn = db.get_conn()
     try:
-        autos = {r["path"]: r["id"] for r in conn.execute(
-            "SELECT id, path FROM kb_folders WHERE source='auto'")}
+        auto_ids = [
+            r["id"]
+            for r in conn.execute("SELECT id FROM kb_folders WHERE source='auto'").fetchall()
+        ]
+        if auto_ids:
+            marks = ",".join("?" * len(auto_ids))
+            conn.execute(
+                f"DELETE FROM chunks WHERE file_id IN (SELECT id FROM kb_files WHERE folder_id IN ({marks}))",
+                auto_ids,
+            )
+            conn.execute(f"DELETE FROM kb_files WHERE folder_id IN ({marks})", auto_ids)
+            conn.execute(f"DELETE FROM kb_folders WHERE id IN ({marks})", auto_ids)
+            removed_folders = len(auto_ids)
+
+        noise_ids = [
+            r["id"]
+            for r in conn.execute("SELECT id, path FROM kb_files").fetchall()
+            if is_kb_noise_file(r["path"])
+        ]
+        if noise_ids:
+            marks = ",".join("?" * len(noise_ids))
+            conn.execute(f"DELETE FROM chunks WHERE file_id IN ({marks})", noise_ids)
+            conn.execute(f"DELETE FROM kb_files WHERE id IN ({marks})", noise_ids)
+            removed_files = len(noise_ids)
+
+        conn.commit()
     finally:
         conn.close()
-    root_paths = {r["path"] for r in roots}
-    added, removed = [], []
-    for p in root_paths - set(autos):
-        add_folder(p, source="auto")
-        added.append(p)
-    for p in set(autos) - root_paths:
-        remove_folder(autos[p])
-        removed.append(p)
-    return added, removed
+
+    db.set_setting("kb_v2_legacy_cleaned", "1")
+    if removed_folders or removed_files:
+        db.vec_index.invalidate()
+    return {
+        "skipped": False,
+        "removed_folders": removed_folders,
+        "removed_files": removed_files,
+    }
 
 
 def import_time():
@@ -168,10 +233,13 @@ def index_folder(folder_id, progress_cb=None, cancel=None):
         raise OllamaNotRunning("向量模型未就绪：" + llm.embed_status()["reason"])
     client = llm.get_embed_client()
 
-    # 1. 扫描
+    # 1. 扫描（过滤系统隐藏文件、desktop.ini 与软件配置/日志噪声）
     if progress_cb:
         progress_cb("scan", 0, 0, root)
-    files = [f for f in scanner.scan_folder(root) if f["ext"] in parsers.SUPPORTED]
+    files = [
+        f for f in scanner.scan_folder(root)
+        if f["ext"] in parsers.SUPPORTED and not is_kb_noise_file(f["path"])
+    ]
 
     # 2. 增量判断：mtime+size 未变且解析管线版本一致才跳过
     conn = db.get_conn()
@@ -273,10 +341,9 @@ def _index_file_into_kb(client, fi, folder_id):
     """解析单个文件并写入知识库。fi 含 path/mtime/size。返回 'ok'/'skip'/'failed'。"""
     if folder_id is None:
         return "skip"
-    # 旧版 .doc 已不再声明支持：跳过而不是记为解析失败，
-    # 否则「失败文件」列表里会堆一片永远修不好的条目
+    # 旧版 .doc 或系统/配置/隐藏噪声文件：直接跳过而不是记为解析失败
     ext = os.path.splitext(fi["path"])[1].lstrip(".").lower()
-    if ext == "doc":
+    if ext == "doc" or is_kb_noise_file(fi["path"]):
         return "skip"
     text = parsers.parse_file(fi["path"])
     if not text:

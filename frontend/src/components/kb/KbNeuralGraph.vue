@@ -723,7 +723,7 @@ function drawFrame() {
   // 2b. 手动连线可选中点备注标签（仅在悬停/选中关联节点时浮现）
   if (activeManualLabels.length) {
     ctx.save()
-    ctx.font = '500 10.5px "Segoe UI Variable Display", "Microsoft YaHei UI", sans-serif'
+    ctx.font = '500 10.5px "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif'
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
     for (const ml of activeManualLabels) {
@@ -812,7 +812,7 @@ function drawFrame() {
         : (cam.scale < 1.05 ? 12 : 16)
     const text = truncateLabel(n.label, maxLen)
     const fontSize = isFocused ? 12 : (isHub ? 11.5 : 11)
-    ctx.font = `${isHub || isFocused ? '600' : '400'} ${fontSize}px "Segoe UI Variable Display", "Microsoft YaHei UI", sans-serif`
+    ctx.font = `${isHub || isFocused ? '600' : '400'} ${fontSize}px "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif`
 
     const tw = ctx.measureText(text).width
     const th = fontSize + 4

@@ -62,8 +62,12 @@ def _is_app_internal(path):
         return True
     return False
 
-from watchdog.events import FileSystemEventHandler
-from watchdog.observers import Observer
+try:
+    from watchdog.events import FileSystemEventHandler
+    from watchdog.observers import Observer
+except ImportError:
+    FileSystemEventHandler = object
+    Observer = None
 
 from backend import fileindex
 from backend.core.scanner import is_temp_file
@@ -144,12 +148,21 @@ class WatchEngine:
 
     def start(self, roots=None):
         self.stop()
+        if Observer is None:
+            return 0
         self._roots = roots or fileindex.enabled_root_paths()
         self.observer = Observer(timeout=1)
         handler = _Handler(self)
-        for r in self._roots:
+        # 若监控根存在父子嵌套（如同时启用 C:\ 与 C:\Users\...\Desktop），跳过已被父目录
+        # recursive=True 覆盖的子目录，避免 ReadDirectoryChangesW 重复投递同一文件事件
+        scheduled = []
+        for r in sorted(self._roots, key=lambda x: len(os.path.abspath(x))):
+            nr = os.path.normcase(os.path.abspath(r)).rstrip("\\/")
+            if any(nr == np or nr.startswith(np + os.sep) for np in scheduled):
+                continue
             try:
                 self.observer.schedule(handler, r, recursive=True)
+                scheduled.append(nr)
             except OSError:
                 continue
         self.observer.start()
@@ -236,6 +249,9 @@ class WatchEngine:
             img_del = conn.execute(
                 "DELETE FROM img_index WHERE path LIKE ? ESCAPE '\\'", (prefix,)
             ).rowcount
+            clip_del = conn.execute(
+                "DELETE FROM img_clip WHERE path LIKE ? ESCAPE '\\'", (prefix,)
+            ).rowcount
             conn.commit()
         finally:
             conn.close()
@@ -243,13 +259,23 @@ class WatchEngine:
             _db.vec_index.invalidate()
         if img_del:
             _db.img_vec_index.invalidate()
+        if clip_del:
+            _db.clip_vec_index.invalidate()
         _db.sync_dir_removed(dir_path)
 
     def _enqueue_doc(self, p):
+        from backend import ai_scope
+        if not ai_scope.in_scope(p):
+            return
         if p not in self._doc_queue:
             self._doc_queue.append(p)
 
     def _enqueue_img(self, p):
+        from backend import ai_scope
+        if not ai_scope.in_scope(p):
+            return
+        if ai_scope.is_noisy_image(p, check_dimensions=False):
+            return
         if p not in self._img_queue:
             self._img_queue.append(p)
 

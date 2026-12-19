@@ -1,9 +1,8 @@
 ; FileButler 安装脚本（Inno Setup 6）
 ;
 ; 前置步骤：
-;   1. cd frontend && npm run build
-;   2. .venv\Scripts\python -m PyInstaller --noconfirm FileButler.spec
-;      （产物 dist\FileButler\，onedir）
+;   1. .\.venv\Scripts\python.exe scripts\build_v2_portable.py
+;      （构建前端 + Rust 原生主程序/USN 服务 + 瘦身 Python Sidecar，组装到 dist\FileButler-v2\）
 ; 编译安装器：
 ;   "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" FileButler.iss
 ;   注意 Inno 可能是 per-user 安装，别只查 Program Files
@@ -12,13 +11,12 @@
 ; 版本号需与 backend/__init__.py 的 __version__ 手工同步
 
 #define MyAppName "FileButler"
-#define MyAppVersion "1.5.5"
+#define MyAppVersion "2.0.0"
 #define MyAppExeName "FileButler.exe"
 
-; PyInstaller onedir 产物目录；可用 ISCC /DSourceDir="dist_132\FileButler" 覆盖，
-; 便于在不动 dist\FileButler 的前提下用新构建出包。
+; v2.0.0 便携组装目录；可用 ISCC /DSourceDir="dist\FileButler-v2" 覆盖。
 #ifndef SourceDir
-#define SourceDir "dist\FileButler"
+#define SourceDir "dist\FileButler-v2"
 #endif
 
 [Setup]
@@ -55,13 +53,17 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Filename: "{app}\{#MyAppExeName}"; Description: "启动 FileButler"; Flags: nowait postinstall; Check: ShouldLaunchAfterInstall
 
 [UninstallRun]
-; 卸载前强制结束 FileButler 进程，避免文件被占用导致卸载残留
+; 卸载前强制结束主进程与 AI Worker，并尝试卸载可选的 NTFS 极速索引服务，避免文件被占用
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM FileButler.exe"; Flags: runhidden; RunOnceId: "KillApp"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM fb-ai-worker.exe"; Flags: runhidden; RunOnceId: "KillWorker"
+Filename: "{app}\FileButlerUsnSvc.exe"; Parameters: "--uninstall"; Flags: runhidden skipifdoesntexist; RunOnceId: "UninstallUsnSvc"
 
 [Code]
 var
   DataDirPage: TInputDirWizardPage;
+  IndexModePage: TInputOptionWizardPage;
   HadPointer: Boolean;
+  HasExistingDb: Boolean;
 
 function PointerFile: String;
 begin
@@ -126,6 +128,27 @@ begin
       DataDirPage.Values[0] := DefaultDataDir;
   end else
     DataDirPage.Values[0] := DefaultDataDir;
+
+  // 判断当前生效数据目录是否已有数据库（用于保护老用户升级不被覆盖偏好）
+  Existing := ExistingDataDir;
+  if Existing = '' then Existing := DefaultDataDir;
+  HasExistingDb := FileExists(Existing + '\catalog.db') or FileExists(Existing + '\filebutler.db');
+
+  IndexModePage := CreateInputOptionPage(DataDirPage.ID,
+    '创建索引库', '选择首次启动的索引方式',
+    '勾选详细索引可搜正文、AI 问答和找图；取消则仅用轻量的 NTFS 快速索引（随时可在设置更改）。',
+    False, False);
+  IndexModePage.Add('创建详细索引库（推荐，支持全文与语义搜索）');
+  IndexModePage.Add('安装 NTFS 极速索引服务（需管理员授权）');
+  if HasExistingDb then begin
+    IndexModePage.Description :=
+      '检测到已有索引库，默认保持当前配置不变。';
+    IndexModePage.Values[0] := False;
+    IndexModePage.Values[1] := False;
+  end else begin
+    IndexModePage.Values[0] := True;
+    IndexModePage.Values[1] := True;
+  end;
 end;
 
 // 本次安装最终要写入的目录；返回 '' 表示不动指针。
@@ -168,7 +191,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
-  Cmd, Target: String;
+  Cmd, Target, Preset, UsnExe: String;
 begin
   if CurStep <> ssPostInstall then Exit;
   Target := EffectiveDataDir;
@@ -179,29 +202,46 @@ begin
       Log('无人值守安装且未指定 /DATADIR，数据目录沿用默认位置')
     else
       Log('数据目录沿用默认位置，无需写指针');
-    Exit;
-  end;
-  Log('数据目录将设为: ' + Target);
-  // 让应用自己写指针（main.py --set-data-dir），安装器不直接落文件：
-  // 一是格式归 backend/db.py 所有，不该有两份实现；
-  // 二是 Inno 写文本用 ANSI，而 db.get_data_dir() 按 UTF-8 读，
-  // 中文路径会读出乱码、isdir 校验失败后静默回落到默认目录。
-  Cmd := '--set-data-dir "' + Target + '"';
-  if Exec(ExpandConstant('{app}\FileButler.exe'), Cmd, '', SW_HIDE,
-          ewWaitUntilTerminated, ResultCode) then begin
-    if ResultCode <> 0 then begin
-      Log('设置数据目录失败，返回码 ' + IntToStr(ResultCode));
+  end else begin
+    Log('数据目录将设为: ' + Target);
+    // 让应用自己写指针（FileButler.exe --set-data-dir），确保 UTF-8 编码不乱码
+    Cmd := '--set-data-dir "' + Target + '"';
+    if Exec(ExpandConstant('{app}\FileButler.exe'), Cmd, '', SW_HIDE,
+            ewWaitUntilTerminated, ResultCode) then begin
+      if ResultCode <> 0 then begin
+        Log('设置数据目录失败，返回码 ' + IntToStr(ResultCode));
+        MsgBox('已安装到 ' + ExpandConstant('{app}') + #13#10
+          + '但数据目录 ' + Target + ' 用不了（无法创建或不可写），'
+          + '应用将使用默认位置。' + #13#10
+          + '你可以在「设置 → 存储与备份」里重新指定。',
+          mbInformation, MB_OK);
+      end;
+    end else begin
+      Log('无法启动 FileButler.exe 设置数据目录');
       MsgBox('已安装到 ' + ExpandConstant('{app}') + #13#10
-        + '但数据目录 ' + Target + ' 用不了（无法创建或不可写），'
-        + '应用将使用默认位置。' + #13#10
-        + '你可以在「设置 → 数据存储位置」里重新指定。',
+        + '但设置数据目录失败，应用将使用默认位置。' + #13#10
+        + '你可以在「设置 → 存储与备份」里重新指定。',
         mbInformation, MB_OK);
     end;
-  end else begin
-    Log('无法启动 FileButler.exe 设置数据目录');
-    MsgBox('已安装到 ' + ExpandConstant('{app}') + #13#10
-      + '但设置数据目录失败，应用将使用默认位置。' + #13#10
-      + '你可以在「设置 → 数据存储位置」里重新指定。',
-      mbInformation, MB_OK);
+  end;
+
+  // 写入安装向导选择的索引模式（全新安装必写；老用户仅在主动勾选时写入）
+  if (not WizardSilent) and ((not HasExistingDb) or IndexModePage.Values[0]) then begin
+    if IndexModePage.Values[0] then
+      Preset := 'detailed'
+    else
+      Preset := 'fast';
+    Log('写入安装索引预设: ' + Preset);
+    Exec(ExpandConstant('{app}\FileButler.exe'), '--set-install-preset ' + Preset,
+         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+
+  // 若勾选了 NTFS 极速索引服务，触发一次管理员授权安装（用户取消也不阻断主程序安装）
+  if (not WizardSilent) and IndexModePage.Values[1] then begin
+    UsnExe := ExpandConstant('{app}\FileButlerUsnSvc.exe');
+    if FileExists(UsnExe) then begin
+      Log('安装 NTFS 极速索引服务: ' + UsnExe);
+      ShellExec('runas', UsnExe, '--install', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
   end;
 end;

@@ -35,11 +35,12 @@ def vl_ready(client=None):
         return False
 
 
-def describe_files(paths, progress_cb=None, cancel=None):
+def describe_files(paths, progress_cb=None, cancel=None, skip_noisy=False):
     """为图片列表生成描述并入库（已描述且未变化的跳过）。
     视觉模型就绪 → 描述+OCR+向量；模型缺失但 Windows OCR 可用 → 仅 OCR
     （descr 空、无向量，关键词图片搜索「搜发票号找截图」照常可用，零模型依赖）。
-    支持 cancel (threading.Event) 随时中止，并按性能档位在每张图间插入错峰休眠以降低 GPU 连续占用。"""
+    支持 cancel (threading.Event) 随时中止，并按性能档位在每张图间插入错峰休眠以降低 GPU 连续占用。
+    skip_noisy=True（后台全量队列使用）时自动跳过小图标/UI 贴图；显式指定图片默认不过滤。"""
     paths = [p for p in paths
              if os.path.splitext(p)[1].lstrip(".").lower() in fileindex.IMAGE_EXTS
              and os.path.exists(p)]
@@ -80,20 +81,37 @@ def describe_files(paths, progress_cb=None, cancel=None):
                 stt = os.stat(path)
             except OSError:
                 continue
+            use_vl = vl_ok
+            if skip_noisy:
+                from backend import ai_scope
+                if ai_scope.is_noisy_image(path, size=stt.st_size, check_dimensions=True):
+                    # 写入 descr=None 哨兵标记行（区别于纯 OCR 的 descr=''），避免 pending_images 死循环
+                    db.upsert_img(path, stt.st_mtime, stt.st_size, None, None, ocr="")
+                    skipped += 1
+                    continue
+                # Win11 自动保存的屏幕截图重复率高，后台自动队列仅走零模型系统 OCR
+                # 提取图中文字，避免视觉模型/API 反复白烧算力与 token
+                if use_vl and ai_scope.is_screenshot_path(path) and winocr.available():
+                    use_vl = False
             old = existing.get(path)
             if old and abs(old["mtime"] - stt.st_mtime) < 1:
-                skipped += 1
-                continue
+                # 噪声图（descr is None）、已有 7B 描述、或本轮仅做纯 OCR 时跳过；
+                # 若此前仅由 clip_img 写入了 OCR（descr == ''）且本轮启用 7B 视觉模型，则继续补全描述！
+                old_d = old.get("descr")
+                if (not use_vl) or (old_d is None) or bool((old_d or "").strip()):
+                    skipped += 1
+                    continue
             try:
-                if vl_ok:
+                if use_vl:
                     vl_used = True
                     desc, ocr = client.describe_image(path, vl_model())
                     if not desc:
                         failed += 1
                         continue
+                    eff_ocr = (ocr or "").strip() or (old.get("ocr") or "" if old else "")
                     vec = embed_client.embed_one(
-                        f"图片描述：{desc}\n图中文字：{ocr}" if ocr else f"图片描述：{desc}")
-                    db.upsert_img(path, stt.st_mtime, stt.st_size, desc, vec, ocr=ocr or "")
+                        f"图片描述：{desc}\n图中文字：{eff_ocr}" if eff_ocr else f"图片描述：{desc}")
+                    db.upsert_img(path, stt.st_mtime, stt.st_size, desc, vec, ocr=eff_ocr)
                     described += 1
                     # 错峰休眠：避免连续满载轰炸 GPU，让前台桌面/视频保持流畅
                     gap_ms = int(get_index_perf_config().get("img_sleep_ms") or 0)
@@ -138,16 +156,34 @@ def describe_files(paths, progress_cb=None, cancel=None):
     return result
 
 
-def pending_images(limit=100000):
-    """文件总索引里尚未描述（或已过期）的图片路径。"""
+def pending_images(limit=100000, include_ocr_only=False):
+    """AI 精选目录内尚未描述（或已过期）的有效图片路径（自动排除小图标与程序贴图）。
+    include_ocr_only=True 时（7B 视觉模型就绪），同步拉出此前仅写入 WinOCR（descr=''）的非截图图片补描。"""
+    from backend import ai_scope
+    scope_clause, scope_params = ai_scope.sql_scope_clause("f.path")
+    extra_cond = " OR (i.descr = '' AND i.vec IS NULL AND COALESCE(i.ocr, '') <> '')" if include_ocr_only else ""
     conn = db.get_conn()
     try:
         rows = conn.execute(
-            "SELECT f.path, f.mtime FROM file_index f "
+            "SELECT f.path, f.mtime, f.size, (i.path IS NOT NULL AND ABS(i.mtime - f.mtime) < 1) AS has_ocr "
+            "FROM file_index f "
             "LEFT JOIN img_index i ON i.path = f.path "
-            "WHERE f.ext IN ('jpg','jpeg','png','gif','bmp','webp','heic','heif','tif','tiff') "
-            "AND (i.path IS NULL OR ABS(i.mtime - f.mtime) >= 1) "
-            "LIMIT ?", (limit,)).fetchall()
-        return [r["path"] for r in rows]
+            f"WHERE {scope_clause} "
+            "AND f.ext IN ('jpg','jpeg','png','gif','bmp','webp','heic','heif','tif','tiff') "
+            "AND +f.size >= ? "
+            f"AND (i.path IS NULL OR ABS(i.mtime - f.mtime) >= 1{extra_cond}) "
+            "LIMIT ?",
+            scope_params + (ai_scope.MIN_IMG_BYTES, limit),
+        ).fetchall()
+        out = []
+        for r in rows:
+            p = r["path"]
+            if ai_scope.is_noisy_image(p, size=r["size"], check_dimensions=False):
+                continue
+            # 截图故意只走免费 OCR，已有新鲜 OCR 行时不重复拉入 7B 队列
+            if r["has_ocr"] and ai_scope.is_screenshot_path(p):
+                continue
+            out.append(p)
+        return out
     finally:
         conn.close()

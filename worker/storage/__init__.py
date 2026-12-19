@@ -1,0 +1,58 @@
+"""FileButler v2.0.0 多库存储层与 v1 → v2 无损迁移器。"""
+from worker.storage.migrate_v1 import (
+    MigrationCancelled,
+    load_migration_state,
+    migrate_v1_to_v2,
+    needs_migration,
+)
+from worker.storage.multi_db import (
+    MMAP_SIZE,
+    OUTBOX_TARGET_DBS,
+    VALID_OUTBOX_KINDS,
+    MultiDbStore,
+    ReadOnlyViolationError,
+    consume_outbox,
+    enqueue_outbox,
+    open_readonly,
+    open_readwrite,
+    sqlite_ro_uri,
+)
+from worker.storage.schema import (
+    DB_NAMES,
+    HOST_WRITABLE_DBS,
+    SCHEMA_VERSION,
+    WORKER_WRITABLE_DBS,
+    find_schema_path,
+    get_schema_version,
+    init_all,
+    init_db,
+    load_schema_sections,
+    normalize_db_name,
+)
+
+__all__ = [
+    "DB_NAMES",
+    "HOST_WRITABLE_DBS",
+    "MMAP_SIZE",
+    "MigrationCancelled",
+    "MultiDbStore",
+    "OUTBOX_TARGET_DBS",
+    "ReadOnlyViolationError",
+    "SCHEMA_VERSION",
+    "VALID_OUTBOX_KINDS",
+    "WORKER_WRITABLE_DBS",
+    "consume_outbox",
+    "enqueue_outbox",
+    "find_schema_path",
+    "get_schema_version",
+    "init_all",
+    "init_db",
+    "load_migration_state",
+    "load_schema_sections",
+    "migrate_v1_to_v2",
+    "needs_migration",
+    "normalize_db_name",
+    "open_readonly",
+    "open_readwrite",
+    "sqlite_ro_uri",
+]

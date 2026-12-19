@@ -1,0 +1,652 @@
+{
+  "fixed_now_local_tuple": [
+    2026,
+    12,
+    7,
+    15,
+    0,
+    0
+  ],
+  "fixed_now_epoch": 1796626800.0,
+  "cases": [
+    {
+      "query": "上周那个带预算表的 PDF 项目方案",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "上周那个带预算表的 PDF 项目方案",
+        "text": "预算表 项目方案",
+        "filters": {
+          "exts": [
+            "pdf"
+          ],
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": 1795968000.0,
+          "mtime_to": 1796572800.0,
+          "days": null,
+          "path_sub": null,
+          "category": null
+        },
+        "chips": [
+          {
+            "key": "time",
+            "type": "time",
+            "label": "时间: 上周",
+            "value": "上周"
+          },
+          {
+            "key": "ext",
+            "type": "ext",
+            "label": "格式: PDF",
+            "value": "pdf"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "上周那个带预算表的 PDF 项目方案",
+      "disabled_chips": [
+        "ext"
+      ],
+      "expected": {
+        "raw": "上周那个带预算表的 PDF 项目方案",
+        "text": "预算表 项目方案",
+        "filters": {
+          "exts": null,
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": 1795968000.0,
+          "mtime_to": 1796572800.0,
+          "days": null,
+          "path_sub": null,
+          "category": null
+        },
+        "chips": [
+          {
+            "key": "time",
+            "type": "time",
+            "label": "时间: 上周",
+            "value": "上周"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "昨天拍的发票",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "昨天拍的发票",
+        "text": "发票",
+        "filters": {
+          "exts": null,
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": 1796486400.0,
+          "mtime_to": 1796572800.0,
+          "days": null,
+          "path_sub": null,
+          "category": "图片"
+        },
+        "chips": [
+          {
+            "key": "time",
+            "type": "time",
+            "label": "时间: 昨天",
+            "value": "昨天"
+          },
+          {
+            "key": "cat",
+            "type": "cat",
+            "label": "类别: 图片",
+            "value": "图片"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "大于100M视频",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "大于100M视频",
+        "text": "",
+        "filters": {
+          "exts": null,
+          "min_size": 104857600,
+          "max_size": null,
+          "mtime_from": null,
+          "mtime_to": null,
+          "days": null,
+          "path_sub": null,
+          "category": "视频"
+        },
+        "chips": [
+          {
+            "key": "min_size",
+            "type": "size",
+            "label": "大小: >100MB",
+            "value": 104857600
+          },
+          {
+            "key": "cat",
+            "type": "cat",
+            "label": "类别: 视频",
+            "value": "视频"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "近7天小于50MB的压缩包",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "近7天小于50MB的压缩包",
+        "text": "",
+        "filters": {
+          "exts": [
+            "zip",
+            "rar",
+            "7z",
+            "tar",
+            "gz"
+          ],
+          "min_size": null,
+          "max_size": 52428800,
+          "mtime_from": 1796022000.0,
+          "mtime_to": null,
+          "days": null,
+          "path_sub": null,
+          "category": null
+        },
+        "chips": [
+          {
+            "key": "time",
+            "type": "time",
+            "label": "时间: 近7天",
+            "value": "近7天"
+          },
+          {
+            "key": "max_size",
+            "type": "size",
+            "label": "大小: <50MB",
+            "value": 52428800
+          },
+          {
+            "key": "ext",
+            "type": "ext",
+            "label": "格式: 压缩包",
+            "value": "zip,rar,7z,tar,gz"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "ext:pdf,docx size:>10mb dm:week 合同",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "ext:pdf,docx size:>10mb dm:week 合同",
+        "text": "合同",
+        "filters": {
+          "exts": [
+            "pdf",
+            "docx"
+          ],
+          "min_size": 10485760,
+          "max_size": null,
+          "mtime_from": null,
+          "mtime_to": null,
+          "days": 7,
+          "path_sub": null,
+          "category": null
+        },
+        "chips": [
+          {
+            "key": "ext",
+            "type": "ext",
+            "label": "格式: PDF,DOCX",
+            "value": "pdf,docx"
+          },
+          {
+            "key": "min_size",
+            "type": "size",
+            "label": "大小: >10MB",
+            "value": 10485760
+          },
+          {
+            "key": "time",
+            "type": "time",
+            "label": "时间: 近7天",
+            "value": "week"
+          }
+        ],
+        "natural_hit": false
+      }
+    },
+    {
+      "query": "关于我们",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "关于我们",
+        "text": "关于我们",
+        "filters": {
+          "exts": null,
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": null,
+          "mtime_to": null,
+          "days": null,
+          "path_sub": null,
+          "category": null
+        },
+        "chips": [],
+        "natural_hit": false
+      }
+    },
+    {
+      "query": "新下载的文档",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "新下载的文档",
+        "text": "新下载的文档",
+        "filters": {
+          "exts": null,
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": null,
+          "mtime_to": null,
+          "days": null,
+          "path_sub": null,
+          "category": null
+        },
+        "chips": [],
+        "natural_hit": false
+      }
+    },
+    {
+      "query": "需求文档",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "需求文档",
+        "text": "需求文档",
+        "filters": {
+          "exts": null,
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": null,
+          "mtime_to": null,
+          "days": null,
+          "path_sub": null,
+          "category": null
+        },
+        "chips": [],
+        "natural_hit": false
+      }
+    },
+    {
+      "query": "桌面上的合同",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "桌面上的合同",
+        "text": "合同",
+        "filters": {
+          "exts": null,
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": null,
+          "mtime_to": null,
+          "days": null,
+          "path_sub": "C:\\Users\\SevenJohn\\Desktop",
+          "category": null
+        },
+        "chips": [
+          {
+            "key": "path",
+            "type": "path",
+            "label": "目录: 桌面",
+            "value": "桌面"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "下载目录里的安装包",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "下载目录里的安装包",
+        "text": "",
+        "filters": {
+          "exts": [
+            "exe",
+            "msi",
+            "msix"
+          ],
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": null,
+          "mtime_to": null,
+          "days": null,
+          "path_sub": "C:\\Users\\SevenJohn\\Downloads",
+          "category": null
+        },
+        "chips": [
+          {
+            "key": "ext",
+            "type": "ext",
+            "label": "格式: 安装包",
+            "value": "exe,msi,msix"
+          },
+          {
+            "key": "path",
+            "type": "path",
+            "label": "目录: 下载",
+            "value": "下载"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "今天修改的表格",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "今天修改的表格",
+        "text": "修改",
+        "filters": {
+          "exts": [
+            "xlsx",
+            "xls",
+            "csv"
+          ],
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": 1796572800.0,
+          "mtime_to": 1796659200.0,
+          "days": null,
+          "path_sub": null,
+          "category": null
+        },
+        "chips": [
+          {
+            "key": "time",
+            "type": "time",
+            "label": "时间: 今天",
+            "value": "今天"
+          },
+          {
+            "key": "ext",
+            "type": "ext",
+            "label": "格式: 表格",
+            "value": "xlsx,xls,csv"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "前天的截图",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "前天的截图",
+        "text": "",
+        "filters": {
+          "exts": null,
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": 1796400000.0,
+          "mtime_to": 1796486400.0,
+          "days": null,
+          "path_sub": null,
+          "category": "图片"
+        },
+        "chips": [
+          {
+            "key": "time",
+            "type": "time",
+            "label": "时间: 前天",
+            "value": "前天"
+          },
+          {
+            "key": "cat",
+            "type": "cat",
+            "label": "类别: 图片",
+            "value": "图片"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "上个月报销单",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "上个月报销单",
+        "text": "报销单",
+        "filters": {
+          "exts": null,
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": 1793462400.0,
+          "mtime_to": 1796054400.0,
+          "days": null,
+          "path_sub": null,
+          "category": null
+        },
+        "chips": [
+          {
+            "key": "time",
+            "type": "time",
+            "label": "时间: 上个月",
+            "value": "上个月"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "最近3天大于5MB的照片",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "最近3天大于5MB的照片",
+        "text": "",
+        "filters": {
+          "exts": null,
+          "min_size": 5242880,
+          "max_size": null,
+          "mtime_from": 1796367600.0,
+          "mtime_to": null,
+          "days": null,
+          "path_sub": null,
+          "category": "图片"
+        },
+        "chips": [
+          {
+            "key": "time",
+            "type": "time",
+            "label": "时间: 近3天",
+            "value": "近3天"
+          },
+          {
+            "key": "min_size",
+            "type": "size",
+            "label": "大小: >5MB",
+            "value": 5242880
+          },
+          {
+            "key": "cat",
+            "type": "cat",
+            "label": "类别: 图片",
+            "value": "图片"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "今年 Word 方案",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "今年 Word 方案",
+        "text": "方案",
+        "filters": {
+          "exts": [
+            "docx",
+            "doc"
+          ],
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": 1767196800.0,
+          "mtime_to": 1798732800.0,
+          "days": null,
+          "path_sub": null,
+          "category": null
+        },
+        "chips": [
+          {
+            "key": "time",
+            "type": "time",
+            "label": "时间: 今年",
+            "value": "今年"
+          },
+          {
+            "key": "ext",
+            "type": "ext",
+            "label": "格式: Word",
+            "value": "docx,doc"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "超过1G的视频",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "超过1G的视频",
+        "text": "",
+        "filters": {
+          "exts": null,
+          "min_size": 1073741824,
+          "max_size": null,
+          "mtime_from": null,
+          "mtime_to": null,
+          "days": null,
+          "path_sub": null,
+          "category": "视频"
+        },
+        "chips": [
+          {
+            "key": "min_size",
+            "type": "size",
+            "label": "大小: >1GB",
+            "value": 1073741824
+          },
+          {
+            "key": "cat",
+            "type": "cat",
+            "label": "类别: 视频",
+            "value": "视频"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "小于500KB的音频",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "小于500KB的音频",
+        "text": "",
+        "filters": {
+          "exts": null,
+          "min_size": null,
+          "max_size": 512000,
+          "mtime_from": null,
+          "mtime_to": null,
+          "days": null,
+          "path_sub": null,
+          "category": "音频"
+        },
+        "chips": [
+          {
+            "key": "max_size",
+            "type": "size",
+            "label": "大小: <500KB",
+            "value": 512000
+          },
+          {
+            "key": "cat",
+            "type": "cat",
+            "label": "类别: 音频",
+            "value": "音频"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "图片文件夹中的风景",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "图片文件夹中的风景",
+        "text": "夹 风景",
+        "filters": {
+          "exts": null,
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": null,
+          "mtime_to": null,
+          "days": null,
+          "path_sub": null,
+          "category": "图片"
+        },
+        "chips": [
+          {
+            "key": "cat",
+            "type": "cat",
+            "label": "类别: 图片",
+            "value": "图片"
+          }
+        ],
+        "natural_hit": true
+      }
+    },
+    {
+      "query": "cat:代码 path:backend 索引",
+      "disabled_chips": [],
+      "expected": {
+        "raw": "cat:代码 path:backend 索引",
+        "text": "索引",
+        "filters": {
+          "exts": null,
+          "min_size": null,
+          "max_size": null,
+          "mtime_from": null,
+          "mtime_to": null,
+          "days": null,
+          "path_sub": "backend",
+          "category": "代码"
+        },
+        "chips": [
+          {
+            "key": "cat",
+            "type": "cat",
+            "label": "类别: 代码",
+            "value": "代码"
+          },
+          {
+            "key": "path",
+            "type": "path",
+            "label": "目录: backend",
+            "value": "backend"
+          }
+        ],
+        "natural_hit": false
+      }
+    }
+  ]
+}

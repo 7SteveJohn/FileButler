@@ -25,6 +25,33 @@ MARKER_FILE = os.path.join(DEFAULT_DIR, "datadir.txt")
 # 当前数据目录与数据库路径（模块级变量，切换时原位更新）
 APP_DIR = DEFAULT_DIR
 DB_PATH = os.path.join(APP_DIR, "filebutler.db")
+# v2.0.0 四库联合连接模式目录（None = 保持 v1 单库 filebutler.db 行为，100% 兼容旧测试与入口）
+_V2_MULTI_DB_DIR = None
+
+
+def enable_v2_multi_db(data_dir):
+    """启用 v2.0.0 四库联合连接（main=knowledge.db, ATTACH content/catalog(ro)/user）。"""
+    global APP_DIR, DB_PATH, _V2_MULTI_DB_DIR
+    abs_dir = os.path.abspath(os.fspath(data_dir))
+    os.makedirs(abs_dir, exist_ok=True)
+    from worker.storage.schema import init_all
+    init_all(abs_dir)
+    with _conn_lock:
+        _V2_MULTI_DB_DIR = abs_dir
+        APP_DIR = abs_dir
+        DB_PATH = os.path.join(abs_dir, "knowledge.db")
+        close_all_conns()
+        _close_cached()
+
+
+def disable_v2_multi_db():
+    """退出 v2.0.0 四库模式并恢复常规单库路径（主要供测试隔离清理使用）。"""
+    global _V2_MULTI_DB_DIR
+    with _conn_lock:
+        _V2_MULTI_DB_DIR = None
+        _apply_data_dir()
+        close_all_conns()
+        _close_cached()
 
 
 # 指针指向但已不存在的目录（None = 正常）。get_data_dir 会回落默认位置，
@@ -255,6 +282,12 @@ CREATE TABLE IF NOT EXISTS img_index (
     ocr TEXT,            -- 视觉模型转录的图中文字（可搜索）
     vec BLOB
 );
+CREATE TABLE IF NOT EXISTS img_clip (
+    path TEXT PRIMARY KEY,
+    mtime REAL,
+    size INTEGER,
+    vec BLOB             -- Chinese-CLIP 512 维半精度落盘向量（本地毫秒级文搜图）
+);
 CREATE TABLE IF NOT EXISTS qa_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT,
@@ -322,6 +355,27 @@ _reap_last = 0.0
 
 
 def _connect():
+    if _V2_MULTI_DB_DIR:
+        from pathlib import Path
+        base = Path(_V2_MULTI_DB_DIR)
+        os.makedirs(base, exist_ok=True)
+        kn_uri = (base / "knowledge.db").as_uri()
+        conn = sqlite3.connect(kn_uri, uri=True, check_same_thread=False, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=15000")
+        if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA mmap_size=268435456")
+        conn.execute("PRAGMA cache_size=-4000")
+        # 挂接另外三库：catalog.db 强制 mode=ro 守卫 Rust 单写者边界
+        conn.execute("ATTACH DATABASE ? AS content_db", (os.fspath(base / "content.db"),))
+        conn.execute("ATTACH DATABASE ? AS catalog_db", ((base / "catalog.db").as_uri() + "?mode=ro",))
+        conn.execute("ATTACH DATABASE ? AS user_db", (os.fspath(base / "user.db"),))
+        with _live_lock:
+            _live_conns[conn] = threading.current_thread()
+        return conn
     os.makedirs(APP_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
@@ -591,6 +645,15 @@ def switch_data_dir(new_dir, overwrite=False, mode="copy", on_status=None):
             except OSError:
                 pass  # 缩略图仅是缓存，失败可忽略（会自动重新生成）
 
+        say("复制本地 AI 模型")
+        old_models = os.path.join(APP_DIR, "models")
+        if os.path.isdir(old_models):
+            try:
+                shutil.copytree(old_models, os.path.join(new_dir, "models"),
+                                dirs_exist_ok=True)
+            except OSError as e:
+                return {"ok": False, "error": f"复制本地模型目录失败：{e}"}
+
         say("迁移个人长期记忆")
         try:
             _migrate_shihai_dir(APP_DIR, new_dir, overwrite=overwrite)
@@ -603,6 +666,18 @@ def switch_data_dir(new_dir, overwrite=False, mode="copy", on_status=None):
         close_all_conns()  # 各线程缓存的连接指向旧库文件，必须失效
         vec_index.invalidate()
         img_vec_index.invalidate()
+        clip_vec_index.invalidate()
+        fact_vec_index.invalidate()
+        try:
+            from backend import contentindex as _ci
+            _ci._ensured = False
+        except Exception:
+            pass
+        try:
+            from backend.memindex import mem_index as _mem_idx
+            _mem_idx.invalidate()
+        except Exception:
+            pass
         try:
             from backend.knowledge import user_memory
             user_memory.reset_memory()
@@ -717,16 +792,33 @@ def remove_data_dir_tree(old_dir):
         shutil.rmtree(old_dir, ignore_errors=True)
 
 
+def _async_wal_checkpoint():
+    """启动后后台异步回收残留 WAL，绝不阻塞主线程创建窗口。"""
+    try:
+        time.sleep(5.0)
+        conn = _connect()
+        try:
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        finally:
+            _close_direct(conn)
+    except Exception:
+        pass
+
+
 def init_db():
+    if _V2_MULTI_DB_DIR:
+        from worker.storage.schema import init_all
+        with _conn_lock:
+            init_all(_V2_MULTI_DB_DIR)
+        return
     with _conn_lock:
         conn = _connect()
         try:
-            # 启动时回收上次运行残留的 WAL：异常退出/长读事务会让 -wal 涨到几百 MB
-            # （实测 419MB vs 900MB 库），之后所有读都要穿过它。busy 时忽略，无害。
-            try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except Exception:
-                pass
+            # 回收上次运行残留的大 WAL：不在主线程同步执行 TRUNCATE checkpoint——
+            # 刚全盘扫完 60 万文件或大量写库后 -wal 可达数百 MB，同步刷盘会把建窗口
+            # 阻塞 30~60 秒（表现为“光有进程没界面”）。改为后台异步线程延迟执行。
+            threading.Thread(target=_async_wal_checkpoint, daemon=True,
+                             name="fb-wal-ckpt").start()
             conn.executescript(SCHEMA)
             # 旧库迁移：kb_folders 补 source 列，img_index 补 ocr 列
             cols = {r[1] for r in conn.execute("PRAGMA table_info(kb_folders)")}
@@ -788,12 +880,24 @@ def ensure_fts():
     """file_index 表就绪后补建 FTS（首次全新安装时 init_db 跑在
     file_index 建表之前，触发器引用的表不存在会整体跳过——
     由 fileindex.ensure_default_roots 建好表后回调这里）。"""
+    if _V2_MULTI_DB_DIR:
+        return
     conn = _connect()
     try:
         _ensure_fts(conn)
         conn.commit()
     finally:
         _close_direct(conn)
+
+
+def _parent_dir_name(path):
+    """提取路径的末级父目录名（不含盘根），用于瘦身后的 file_fts 索引。"""
+    if not path:
+        return ""
+    d = os.path.dirname(path).rstrip("\\/")
+    if not d or d.endswith(":"):
+        return ""
+    return os.path.basename(d)
 
 
 def _ensure_fts(conn):
@@ -805,13 +909,11 @@ def _ensure_fts(conn):
     - 触发器用显式 DELETE（不依赖 content 表同步）
     - 一致性重建逐行 INSERT（不用 'rebuild' 特殊命令）
 
-    v1.3.0 拼音列：file_index 增加 pinyin / pinyin_ini / photo_time 三列，
-    file_fts 同步带 pinyin 两列（fts5 不能加列，检测到旧结构整体重建）。
+    v1.3.0 拼音列：file_index 增加 pinyin / pinyin_ini / photo_time 三列。
+    v1.6.0 FTS 瘦身：去掉完整绝对路径 path 的 trigram 倒排膨胀，改为仅索引
+    (name, parent_name, pinyin, pinyin_ini)，磁盘占用大幅下降。
     """
     try:
-        # 拼音/拍摄时间列：旧库补列（触发器与搜索都引用，必须先于触发器创建）。
-        # cols 为空说明 file_index 还没建（全新安装 init_db 先行），跳过由
-        # ensure_default_roots 建表后重入本函数
         cols = {r[1] for r in conn.execute("PRAGMA table_info(file_index)")}
         if cols:
             if "pinyin" not in cols:
@@ -820,29 +922,43 @@ def _ensure_fts(conn):
                 conn.execute("ALTER TABLE file_index ADD COLUMN pinyin_ini TEXT")
             if "photo_time" not in cols:
                 conn.execute("ALTER TABLE file_index ADD COLUMN photo_time REAL")
+            if "parent_name" not in cols:
+                conn.execute("ALTER TABLE file_index ADD COLUMN parent_name TEXT")
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE name='file_fts'").fetchone()
-        if row and ("content=" in (row["sql"] or "")
-                    or "pinyin" not in (row["sql"] or "")):
-            # 旧式外部内容表，或无拼音列的旧独立表 → 重建（fts5 不能加列）
+        fts_sql = (row["sql"] or "") if row else ""
+        need_migrate = bool(row and ("content=" in fts_sql
+                                     or "pinyin" not in fts_sql
+                                     or "parent_name" not in fts_sql))
+        if need_migrate:
+            # 大库（> 1000 行）上同步 DROP 几百 MB 的旧 file_fts 会把主线程建窗口
+            # 阻塞几十秒（表现为“光有进程没界面”）；大库一律放后台线程平滑迁移，
+            # 窗口瞬间弹出，期间内存索引正常加载提供毫秒级检索。
+            is_large = bool(conn.execute(
+                "SELECT 1 FROM file_index LIMIT 1 OFFSET 1000").fetchone())
+            if is_large:
+                threading.Thread(target=_fts_migrate_async, daemon=True,
+                                 name="fb-fts-migrate").start()
+                return
+            # 小库 / 单测：瞬间同步迁移
             conn.execute("DROP TABLE IF EXISTS file_fts")
             conn.execute("DROP TRIGGER IF EXISTS fi_ai")
             conn.execute("DROP TRIGGER IF EXISTS fi_ad")
             conn.execute("DROP TRIGGER IF EXISTS fi_au")
         conn.executescript("""
 CREATE VIRTUAL TABLE IF NOT EXISTS file_fts USING fts5(
-    name, path, pinyin, pinyin_ini, tokenize='trigram');
+    name, parent_name, pinyin, pinyin_ini, tokenize='trigram');
 CREATE TRIGGER IF NOT EXISTS fi_ai AFTER INSERT ON file_index BEGIN
-    INSERT INTO file_fts(rowid, name, path, pinyin, pinyin_ini)
-    VALUES (new.id, new.name, new.path, new.pinyin, new.pinyin_ini);
+    INSERT INTO file_fts(rowid, name, parent_name, pinyin, pinyin_ini)
+    VALUES (new.id, new.name, COALESCE(new.parent_name, ''), new.pinyin, new.pinyin_ini);
 END;
 CREATE TRIGGER IF NOT EXISTS fi_ad AFTER DELETE ON file_index BEGIN
     DELETE FROM file_fts WHERE rowid = old.id;
 END;
 CREATE TRIGGER IF NOT EXISTS fi_au AFTER UPDATE ON file_index BEGIN
     DELETE FROM file_fts WHERE rowid = old.id;
-    INSERT INTO file_fts(rowid, name, path, pinyin, pinyin_ini)
-    VALUES (new.id, new.name, new.path, new.pinyin, new.pinyin_ini);
+    INSERT INTO file_fts(rowid, name, parent_name, pinyin, pinyin_ini)
+    VALUES (new.id, new.name, COALESCE(new.parent_name, ''), new.pinyin, new.pinyin_ini);
 END;
 """)
         # 一致性检查：数量不一致（进程被杀导致触发器中断等）时后台重建。
@@ -852,6 +968,54 @@ END;
                          name="fb-fts-check").start()
     except Exception as e:
         print("FTS5 init skipped:", e)  # FTS 不可用时搜索自动退回 LIKE
+
+
+def _fts_migrate_async():
+    """后台将旧版臃肿 file_fts 平滑迁移为瘦身版 (name, parent_name, pinyin, pinyin_ini)。"""
+    global _fts_rebuilding
+    if _fts_rebuilding or not _fts_rebuild_lock.acquire(blocking=False):
+        return
+    _fts_rebuilding = True
+    conn = None
+    try:
+        # 稍作让路，等窗口完成首屏渲染与内存索引启动加载后再开始写盘迁移
+        time.sleep(3.0)
+        conn = _connect()
+        conn.execute("DROP TABLE IF EXISTS file_fts")
+        conn.execute("DROP TRIGGER IF EXISTS fi_ai")
+        conn.execute("DROP TRIGGER IF EXISTS fi_ad")
+        conn.execute("DROP TRIGGER IF EXISTS fi_au")
+        conn.executescript("""
+CREATE VIRTUAL TABLE IF NOT EXISTS file_fts USING fts5(
+    name, parent_name, pinyin, pinyin_ini, tokenize='trigram');
+CREATE TRIGGER IF NOT EXISTS fi_ai AFTER INSERT ON file_index BEGIN
+    INSERT INTO file_fts(rowid, name, parent_name, pinyin, pinyin_ini)
+    VALUES (new.id, new.name, COALESCE(new.parent_name, ''), new.pinyin, new.pinyin_ini);
+END;
+CREATE TRIGGER IF NOT EXISTS fi_ad AFTER DELETE ON file_index BEGIN
+    DELETE FROM file_fts WHERE rowid = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS fi_au AFTER UPDATE ON file_index BEGIN
+    DELETE FROM file_fts WHERE rowid = old.id;
+    INSERT INTO file_fts(rowid, name, parent_name, pinyin, pinyin_ini)
+    VALUES (new.id, new.name, COALESCE(new.parent_name, ''), new.pinyin, new.pinyin_ini);
+END;
+""")
+        conn.commit()
+        _fts_resync(conn)
+        print("[fts] background slim migration done")
+    except Exception as e:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        print("[fts] background slim migration failed:", e)
+    finally:
+        if conn is not None:
+            _close_direct(conn)
+        _fts_rebuilding = False
+        _fts_rebuild_lock.release()
 
 
 def _check_fts_consistency():
@@ -907,17 +1071,13 @@ def _fts_rebuild_async():
     threading.Thread(target=_run, daemon=True, name="fb-fts-rebuild").start()
 
 
-def _fts_resync(conn, batch=5000):
-    """把 file_fts 全量对齐到 file_index（分批短事务，不长期占写锁）。
+def _fts_resync(conn, batch=1000, sleep_sec=0.04):
+    """把 file_fts 全量对齐到 file_index（分批短事务 + 礼让休眠，不长期占写锁、不卡 UI）。
 
     两阶段，均按 id 升序推进，每批一个事务：
       1) 分批清空 file_fts 现有行；
       2) 按 file_index.id 升序分批 INSERT OR REPLACE 重灌。
-    两批之间其他线程的写入照常提交；阶段 1 之后触发器新写入的行会被
-    阶段 2 用 file_index 里的现值重写（OR REPLACE），不会丢也不会撞
-    唯一 rowid；期间被删除的文件由触发器同步删除，重灌不会复活它们。
-    进程中途被杀会留下不一致计数，下次启动 _check_fts_consistency
-    再次触发重建，自愈。"""
+    每批提交后短暂休眠 sleep_sec，确保前台查询、设置保存与窗口渲染零卡顿。"""
     while True:  # 阶段 1：分批清空
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -931,26 +1091,31 @@ def _fts_resync(conn, batch=5000):
         except Exception:
             conn.rollback()
             raise
+        if sleep_sec:
+            time.sleep(sleep_sec)
     last = 0  # 阶段 2：分批重灌
     while True:
         conn.execute("BEGIN IMMEDIATE")
         try:
             rows = conn.execute(
-                "SELECT id, name, path, pinyin, pinyin_ini FROM file_index WHERE id>? "
+                "SELECT id, name, path, parent_name, pinyin, pinyin_ini FROM file_index WHERE id>? "
                 "ORDER BY id LIMIT ?", (last, batch)).fetchall()
             if not rows:
                 conn.commit()
                 break
             conn.executemany(
-                "INSERT OR REPLACE INTO file_fts(rowid, name, path, pinyin, pinyin_ini) "
+                "INSERT OR REPLACE INTO file_fts(rowid, name, parent_name, pinyin, pinyin_ini) "
                 "VALUES(?,?,?,?,?)",
-                [(r["id"], r["name"], r["path"], r["pinyin"], r["pinyin_ini"])
+                [(r["id"], r["name"], r["parent_name"] or _parent_dir_name(r["path"]),
+                  r["pinyin"], r["pinyin_ini"])
                  for r in rows])
             last = rows[-1]["id"]
             conn.commit()
         except Exception:
             conn.rollback()
             raise
+        if sleep_sec:
+            time.sleep(sleep_sec)
 
 
 # ---------- 知识库块 FTS（P1 混合检索的词法通道） ----------
@@ -1361,6 +1526,7 @@ def compress_legacy_vectors():
     if converted:
         vec_index.invalidate()
         img_vec_index.invalidate()
+        clip_vec_index.invalidate()
     return converted
 
 
@@ -1377,6 +1543,7 @@ class VectorIndex:
         self._ids = None
         self._matrix = None
         self._by_dim = None   # {dim: (ids_int64, norm_matrix_float32)}
+        self._hub_cache = {}  # dim -> (anchor_bytes, hub_float32)
         self._lock = threading.Lock()
 
     def invalidate(self):
@@ -1384,6 +1551,7 @@ class VectorIndex:
             self._ids = None
             self._matrix = None
             self._by_dim = None
+            self._hub_cache = {}
 
     def _ensure_loaded(self):
         with self._lock:
@@ -1469,9 +1637,58 @@ class VectorIndex:
             best.sort(key=lambda x: -x[1])
             return [(int(ids[g]), s) for g, s in best[:k]]
 
+    def search_debiased(self, query_vec, anchor_vec, alpha=0.65, k=12):
+        """扣除通用背景锚点 Hubness 偏置的余弦检索，返回 [(id, raw_score, adj_score)]。
+        adj = raw - alpha * (matrix @ anchor_vec)，按 adj 降序。
+        有效消除壁纸/风景照等“万金油枢纽图”在搜任意词时霸榜误报的问题。"""
+        import numpy as np
+        self._ensure_loaded()
+        with self._lock:
+            q = np.asarray(query_vec, dtype=np.float32).reshape(-1)
+            a = np.asarray(anchor_vec, dtype=np.float32).reshape(-1)
+            if q.size == 0 or q.size != a.size:
+                return []
+            dim = int(q.size)
+            slot = (self._by_dim or {}).get(dim)
+            if (self._ids is not None and self._matrix is not None
+                    and self._matrix.ndim == 2 and self._matrix.shape[1] == dim
+                    and (slot is None or self._ids is not slot[0])):
+                slot = (self._ids, self._matrix)
+            if slot is None:
+                return []
+            ids, matrix = slot
+            if len(ids) == 0:
+                return []
+            qn = np.linalg.norm(q)
+            an = np.linalg.norm(a)
+            if qn == 0 or an == 0:
+                return []
+            q = q / qn
+            a = a / an
+            a_key = a.tobytes()
+            cached = self._hub_cache.get(dim)
+            if cached is not None and cached[0] == a_key and len(cached[1]) == len(ids):
+                hub = cached[1]
+            else:
+                hub = matrix @ a
+                self._hub_cache[dim] = (a_key, hub)
+            k = min(k, len(ids))
+            best = []
+            step = 8192
+            for start in range(0, len(ids), step):
+                raw = matrix[start:start + step] @ q
+                adj = raw - float(alpha) * hub[start:start + step]
+                m = len(adj)
+                top = min(k, m)
+                idx = np.argpartition(-adj, top - 1)[:top]
+                best += [(start + int(i), float(raw[i]), float(adj[i])) for i in idx]
+            best.sort(key=lambda x: -x[2])
+            return [(int(ids[g]), rs, ajs) for g, rs, ajs in best[:k]]
+
 
 vec_index = VectorIndex("SELECT id, vec FROM chunks WHERE vec IS NOT NULL")
 img_vec_index = VectorIndex("SELECT rowid AS id, vec FROM img_index WHERE vec IS NOT NULL")
+clip_vec_index = VectorIndex("SELECT rowid AS id, vec FROM img_clip WHERE vec IS NOT NULL")
 fact_vec_index = VectorIndex("SELECT id, vec FROM kb_facts WHERE state='active' AND vec IS NOT NULL")
 
 
@@ -1522,6 +1739,8 @@ def sync_path_moved(old_path, new_path):
         return
     is_dir = os.path.isdir(new_abs)
     conn = get_conn()
+    img_touched = False
+    clip_touched = False
     try:
         if is_dir:
             from backend import fileindex as _fi
@@ -1575,6 +1794,21 @@ def sync_path_moved(old_path, new_path):
                     (prefix,)).fetchall():
                 conn.execute("UPDATE kb_links SET dst_path=? WHERE id=?",
                              (new_base + r["dst_path"][plen:], r["id"]))
+            # 5. img_index / img_clip
+            for tbl in ("img_index", "img_clip"):
+                rows_i = conn.execute(
+                    f"SELECT path FROM {tbl} WHERE path LIKE ? ESCAPE '\\'",
+                    (prefix,)).fetchall()
+                if rows_i:
+                    for r in rows_i:
+                        np_ = new_base + r["path"][plen:]
+                        conn.execute(f"UPDATE OR IGNORE {tbl} SET path=? WHERE path=?",
+                                     (np_, r["path"]))
+                    conn.execute(f"DELETE FROM {tbl} WHERE path LIKE ? ESCAPE '\\'", (prefix,))
+                    if tbl == "img_index":
+                        img_touched = True
+                    else:
+                        clip_touched = True
         else:
             # 1. favorites
             fav = conn.execute("SELECT note, created_at FROM favorites WHERE path=?",
@@ -1599,11 +1833,26 @@ def sync_path_moved(old_path, new_path):
             conn.execute("UPDATE kb_shadow SET src_path=? WHERE src_path=?", (new_abs, old_abs))
             conn.execute("UPDATE kb_links SET src_path=? WHERE src_path=?", (new_abs, old_abs))
             conn.execute("UPDATE kb_links SET dst_path=? WHERE dst_path=?", (new_abs, old_abs))
+            # 5. img_index / img_clip
+            c1 = conn.execute("UPDATE OR IGNORE img_index SET path=? WHERE path=?",
+                              (new_abs, old_abs)).rowcount
+            c1 += conn.execute("DELETE FROM img_index WHERE path=?", (old_abs,)).rowcount
+            if c1:
+                img_touched = True
+            c2 = conn.execute("UPDATE OR IGNORE img_clip SET path=? WHERE path=?",
+                              (new_abs, old_abs)).rowcount
+            c2 += conn.execute("DELETE FROM img_clip WHERE path=?", (old_abs,)).rowcount
+            if c2:
+                clip_touched = True
         conn.commit()
     except Exception:
         pass
     finally:
         conn.close()
+    if img_touched:
+        img_vec_index.invalidate()
+    if clip_touched:
+        clip_vec_index.invalidate()
     try:
         from backend import contentindex
         if is_dir:
@@ -1615,20 +1864,28 @@ def sync_path_moved(old_path, new_path):
 
 
 def sync_path_removed(path):
-    """文件被彻底删除或送入回收站后，同步清理 doc_content_* 与知识库悬空链接/专题条目。"""
+    """文件被彻底删除或送入回收站后，同步清理 doc_content_*、图片索引与知识库悬空链接/专题条目。"""
     if not path:
         return
     ap = os.path.abspath(path)
     conn = get_conn()
+    img_del = 0
+    clip_del = 0
     try:
         conn.execute("DELETE FROM kb_collection_files WHERE path=?", (ap,))
         conn.execute("DELETE FROM kb_links WHERE src_path=?", (ap,))
         conn.execute("UPDATE kb_links SET dst_path='' WHERE dst_path=?", (ap,))
+        img_del = conn.execute("DELETE FROM img_index WHERE path=?", (ap,)).rowcount
+        clip_del = conn.execute("DELETE FROM img_clip WHERE path=?", (ap,)).rowcount
         conn.commit()
     except Exception:
         pass
     finally:
         conn.close()
+    if img_del:
+        img_vec_index.invalidate()
+    if clip_del:
+        clip_vec_index.invalidate()
     try:
         from backend import contentindex
         contentindex.remove_path(ap)
@@ -1637,7 +1894,7 @@ def sync_path_removed(path):
 
 
 def sync_dir_removed(dir_path):
-    """目录被删除或移走时，同步清理 doc_content_* 与知识库链接/专题条目。"""
+    """目录被删除或移走时，同步清理 doc_content_*、图片索引与知识库链接/专题条目。"""
     if not dir_path:
         return
     try:
@@ -1646,15 +1903,23 @@ def sync_dir_removed(dir_path):
     except Exception:
         return
     conn = get_conn()
+    img_del = 0
+    clip_del = 0
     try:
         conn.execute("DELETE FROM kb_collection_files WHERE path LIKE ? ESCAPE '\\'", (prefix,))
         conn.execute("DELETE FROM kb_links WHERE src_path LIKE ? ESCAPE '\\'", (prefix,))
         conn.execute("UPDATE kb_links SET dst_path='' WHERE dst_path LIKE ? ESCAPE '\\'", (prefix,))
+        img_del = conn.execute("DELETE FROM img_index WHERE path LIKE ? ESCAPE '\\'", (prefix,)).rowcount
+        clip_del = conn.execute("DELETE FROM img_clip WHERE path LIKE ? ESCAPE '\\'", (prefix,)).rowcount
         conn.commit()
     except Exception:
         pass
     finally:
         conn.close()
+    if img_del:
+        img_vec_index.invalidate()
+    if clip_del:
+        clip_vec_index.invalidate()
     try:
         from backend import contentindex
         contentindex.remove_under(dir_path)
@@ -1663,13 +1928,21 @@ def sync_dir_removed(dir_path):
 
 
 def img_rows_by_paths(paths):
+    if not paths:
+        return {}
+    out = {}
     conn = get_conn()
     try:
-        marks = ",".join("?" * len(paths))
-        rows = conn.execute(
-            f"SELECT path, mtime, descr FROM img_index WHERE path IN ({marks})",
-            list(paths)).fetchall()
-        return {r["path"]: dict(r) for r in rows}
+        plist = list(paths)
+        for i in range(0, len(plist), 500):
+            batch = plist[i:i + 500]
+            marks = ",".join("?" * len(batch))
+            rows = conn.execute(
+                f"SELECT path, mtime, descr, COALESCE(ocr,'') AS ocr FROM img_index WHERE path IN ({marks})",
+                batch).fetchall()
+            for r in rows:
+                out[r["path"]] = dict(r)
+        return out
     finally:
         conn.close()
 
@@ -1680,7 +1953,7 @@ def img_rows_by_rowids(rowids):
     try:
         marks = ",".join("?" * len(rowids))
         rows = conn.execute(
-            f"SELECT rowid, path, descr, COALESCE(ocr,'') AS ocr FROM img_index "
+            f"SELECT rowid, path, COALESCE(descr,'') AS descr, COALESCE(ocr,'') AS ocr FROM img_index "
             f"WHERE rowid IN ({marks})", list(rowids)).fetchall()
         return {r["rowid"]: {"path": r["path"], "descr": r["descr"], "ocr": r["ocr"]}
                 for r in rows}
@@ -1693,7 +1966,7 @@ def img_keyword_search(query, k=4):
     conn = get_conn()
     try:
         rows = conn.execute(
-            "SELECT path, descr, COALESCE(ocr,'') AS ocr FROM img_index "
+            "SELECT path, COALESCE(descr,'') AS descr, COALESCE(ocr,'') AS ocr FROM img_index "
             "WHERE descr LIKE ? OR ocr LIKE ? LIMIT ?",
             (f"%{query}%", f"%{query}%", k)).fetchall()
         return [{"path": r["path"], "descr": r["descr"], "ocr": r["ocr"]} for r in rows]
@@ -1713,6 +1986,96 @@ def upsert_img(path, mtime, size, descr, vec, ocr=""):
         conn.commit()
     finally:
         conn.close()
+
+
+def clip_rows_by_rowids(rowids):
+    """Chinese-CLIP 向量检索结果（rowid）→ {rowid: {path, mtime, size}}。"""
+    if not rowids:
+        return {}
+    conn = get_conn()
+    try:
+        marks = ",".join("?" * len(rowids))
+        rows = conn.execute(
+            f"SELECT rowid, path, mtime, size FROM img_clip WHERE rowid IN ({marks})",
+            list(rowids),
+        ).fetchall()
+        return {r["rowid"]: {"path": r["path"], "mtime": r["mtime"], "size": r["size"]}
+                for r in rows}
+    finally:
+        conn.close()
+
+
+def clip_rows_by_paths(paths):
+    """按路径批量查 img_clip 已有记录，返回 {path: {mtime, size}}。"""
+    if not paths:
+        return {}
+    out = {}
+    conn = get_conn()
+    try:
+        for i in range(0, len(paths), 500):
+            batch = paths[i:i + 500]
+            marks = ",".join("?" * len(batch))
+            rows = conn.execute(
+                f"SELECT path, mtime, size FROM img_clip WHERE path IN ({marks})",
+                batch,
+            ).fetchall()
+            for r in rows:
+                out[r["path"]] = {"mtime": r["mtime"], "size": r["size"]}
+        return out
+    finally:
+        conn.close()
+
+
+def upsert_clip_img(path, mtime, size, vec):
+    upsert_clip_img_batch([(path, mtime, size, vec)])
+
+
+def upsert_clip_img_batch(items):
+    """批量写入/更新 img_clip（单事务 commit + SQLite 锁冲突退避重试，避免机械盘逐条 fsync 与锁表中断）。
+    items: [(path, mtime, size, vec_or_none), ...]"""
+    if not items:
+        return
+    import time as _t
+    payload = [
+        (p, mt, sz, encode_vec(v) if v is not None else None)
+        for p, mt, sz, v in items
+    ]
+    last_err = None
+    for attempt in range(6):
+        conn = get_conn()
+        try:
+            conn.executemany(
+                "INSERT INTO img_clip(path,mtime,size,vec) VALUES(?,?,?,?) "
+                "ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime, size=excluded.size, vec=excluded.vec",
+                payload,
+            )
+            conn.commit()
+            return
+        except sqlite3.OperationalError as e:
+            msg = str(e).lower()
+            last_err = e
+            if ("locked" in msg or "busy" in msg) and attempt < 5:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                _t.sleep(0.15 * (2 ** attempt))
+                continue
+            raise
+        finally:
+            conn.close()
+    if last_err:
+        raise last_err
+
+
+def remove_clip_img(path):
+    conn = get_conn()
+    try:
+        conn.execute("DELETE FROM img_clip WHERE path=?", (path,))
+        conn.commit()
+    finally:
+        conn.close()
+    clip_vec_index.invalidate()
 
 
 # ---------- 磁盘水位与智能选盘 ----------
@@ -1984,36 +2347,38 @@ def vacuum(on_done=None):
             return 0
 
     before = _size()
+    result = None
     try:
         free = _shutil.disk_usage(os.path.dirname(DB_PATH) or ".").free
         if free < before * 2:
-            return {"ok": False, "before": before, "after": before,
-                    "error": f"磁盘空闲空间不足（VACUUM 需约 2 倍库大小："
-                             f"{before * 2 // 1048576} MB）"}
-        # SQLite 不截断「仍被某个连接内存映射着」的库文件。_connect() 开 256MB mmap 换
-        # 2.5-3.5 倍读加速，而连接是按线程长期缓存的（UI / watcher / 预热线程各一条），
-        # vacuum_db 又跑在后台新线程上——只关自己那条没用。所以先撤掉所有活连接的映射，
-        # VACUUM 完再恢复。
-        suspended = _suspend_mmap()
-        conn = _connect()
-        try:
-            conn.execute("PRAGMA mmap_size=0")
-            conn.execute("VACUUM")
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            conn.commit()
-        finally:
-            _close_direct(conn)
-            _resume_mmap(suspended)
-        # 结构已重写，作废"未变更跳过"标记，让下次退出备份必定执行
-        try:
-            os.remove(_backup_sig_file())
-        except OSError:
-            pass
-        after = _size()
-        result = {"ok": True, "before": before, "after": after}
-        if after >= before:
-            result["note"] = ("页已重组但文件没缩小：多半是监控/扫描线程还持有映射连接，"
-                              "等它们下次取连接后再压缩一次")
+            result = {"ok": False, "before": before, "after": before,
+                      "error": f"磁盘空闲空间不足（VACUUM 需约 2 倍库大小："
+                               f"{before * 2 // 1048576} MB）"}
+        else:
+            # SQLite 不截断「仍被某个连接内存映射着」的库文件。_connect() 开 256MB mmap 换
+            # 2.5-3.5 倍读加速，而连接是按线程长期缓存的（UI / watcher / 预热线程各一条），
+            # vacuum_db 又跑在后台新线程上——只关自己那条没用。所以先撤掉所有活连接的映射，
+            # VACUUM 完再恢复。
+            suspended = _suspend_mmap()
+            conn = _connect()
+            try:
+                conn.execute("PRAGMA mmap_size=0")
+                conn.execute("VACUUM")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.commit()
+            finally:
+                _close_direct(conn)
+                _resume_mmap(suspended)
+            # 结构已重写，作废"未变更跳过"标记，让下次退出备份必定执行
+            try:
+                os.remove(_backup_sig_file())
+            except OSError:
+                pass
+            after = _size()
+            result = {"ok": True, "before": before, "after": after}
+            if after >= before:
+                result["note"] = ("页已重组但文件没缩小：多半是监控/扫描线程还持有映射连接，"
+                                  "等它们下次取连接后再压缩一次")
     except Exception as e:
         result = {"ok": False, "before": before, "after": _size(), "error": str(e)}
     if on_done:
@@ -2033,6 +2398,38 @@ def db_file_sizes():
         except OSError:
             out[key] = 0
     return out
+
+
+def db_fragmentation():
+    """巡检数据库空洞率（freelist_count / page_count），供设置页温和提示一键 VACUUM。"""
+    try:
+        conn = get_conn()
+        try:
+            page_count = int(conn.execute("PRAGMA page_count").fetchone()[0] or 0)
+            freelist = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+            page_size = int(conn.execute("PRAGMA page_size").fetchone()[0] or 4096)
+        finally:
+            conn.close()
+        ratio = (freelist / page_count) if page_count > 0 else 0.0
+        waste_bytes = freelist * page_size
+        db_bytes = page_count * page_size
+        # 仅当空洞占比 >= 40% 且总库 >= 50MB 时温和提示，避免小库打扰
+        suggest = ratio >= 0.40 and db_bytes >= 50 * 1024 * 1024
+        return {
+            "page_count": page_count,
+            "freelist_count": freelist,
+            "waste_bytes": waste_bytes,
+            "waste_ratio": round(ratio, 4),
+            "suggest_vacuum": suggest,
+        }
+    except Exception:
+        return {
+            "page_count": 0,
+            "freelist_count": 0,
+            "waste_bytes": 0,
+            "waste_ratio": 0.0,
+            "suggest_vacuum": False,
+        }
 
 
 def list_backups():
@@ -2117,7 +2514,13 @@ def restore_backup(backup_path):
                     pass
         vec_index.invalidate()
         img_vec_index.invalidate()
+        clip_vec_index.invalidate()
         fact_vec_index.invalidate()
+        try:
+            from backend.memindex import mem_index as _mem_idx
+            _mem_idx.invalidate()
+        except Exception:
+            pass
         close_all_conns()  # 覆盖了库内容，缓存连接必须失效（配合 need_restart）
     return {"ok": True, "need_restart": True, "safety_copy": safety}
 

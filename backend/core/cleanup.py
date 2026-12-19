@@ -64,6 +64,7 @@ def dedupe_cleanup(groups, keep_rule="newest", dry_run=False, keep_paths=None):
                 try:
                     from backend import fileindex
                     fileindex.remove_file(p)
+                    db.sync_path_removed(p)
                 except Exception:
                     pass
                 moved += 1

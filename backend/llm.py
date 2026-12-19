@@ -10,55 +10,42 @@ import requests
 
 from backend import db
 from backend import dpapi
+from backend import model_rec
 from backend.ollama_client import OllamaClient, http_error_detail, post_retry
 
+
+def _cloud_models(url):
+    cfg = model_rec.CLOUD_RECOMMEND.get(url) or {}
+    return [dict(m) for m in cfg.get("models", ())]
+
+
 # 常见 OpenAI 兼容服务商（填到 /v1 或等价路径为止）
-# models: 该服务商在售推荐模型（name 用于自动填充，note 为说明）
+# models: 该服务商 2026-12 兜底推荐模型（与 model_rec.CLOUD_RECOMMEND 保持严格同步）
 # local: 本机服务，无需密钥，请求必须绕过系统代理
 LMSTUDIO_BASE = "http://127.0.0.1:1234/v1"
+STRATA_BASE = "http://127.0.0.1:8080/v1"
 API_PRESETS = [
     {"label": "LM Studio（本机）", "value": LMSTUDIO_BASE, "local": True,
      "models": []},
-    # 各家模型 id 随版本漂移（v2.5/v2.6/flash/pro 命名各家文章说法不一），
-    # 不硬编码：预设只填地址，模型一律走「拉取模型列表」从服务端取真实 id
+    {"label": "Strata（本机）", "value": STRATA_BASE, "local": True,
+     "no_embeddings": True, "models": []},
+    # 各家模型 id 随版本漂移，预设只填地址，模型走「拉取模型列表」从服务端取真实 id
     {"label": "小米 MiMo", "value": "https://api.xiaomimimo.com/v1",
      "models": []},
     {"label": "DeepSeek", "value": "https://api.deepseek.com/v1",
-     "models": [
-         {"name": "deepseek-chat", "note": "V4-Pro 通用（峰谷计价，闲时半价）"},
-         {"name": "deepseek-reasoner", "note": "深度推理"},
-     ]},
+     "models": _cloud_models("https://api.deepseek.com/v1")},
     {"label": "智谱 GLM", "value": "https://open.bigmodel.cn/api/paas/v4",
-     "models": [
-         {"name": "glm-4.7-flash", "note": "免费 200K，高性价比"},
-         {"name": "glm-5.2", "note": "旗舰 1M 上下文"},
-         {"name": "glm-5.1", "note": "上代旗舰"},
-     ]},
+     "models": _cloud_models("https://open.bigmodel.cn/api/paas/v4")},
     {"label": "Kimi / Moonshot", "value": "https://api.moonshot.cn/v1",
-     "models": [
-         {"name": "kimi-k3", "note": "最新旗舰（k2 已下线）"},
-         {"name": "moonshot-v1-128k", "note": "长文本 128K"},
-     ]},
+     "models": _cloud_models("https://api.moonshot.cn/v1")},
     {"label": "通义千问", "value": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-     "models": [
-         {"name": "qwen-plus-latest", "note": "均衡高性价比"},
-         {"name": "qwen3-max", "note": "旗舰推理"},
-         {"name": "qwen-flash", "note": "轻量低价"},
-     ]},
+     "models": _cloud_models("https://dashscope.aliyuncs.com/compatible-mode/v1")},
     {"label": "硅基流动", "value": "https://api.siliconflow.cn/v1",
-     "models": [
-         {"name": "Qwen/Qwen3-235B-A22B-Instruct", "note": "开源大模型免费档"},
-         {"name": "deepseek-ai/DeepSeek-V3", "note": "开源通用"},
-     ]},
+     "models": _cloud_models("https://api.siliconflow.cn/v1")},
     {"label": "OpenRouter", "value": "https://openrouter.ai/api/v1",
-     "models": [
-         {"name": "openrouter/auto", "note": "自动路由最佳模型"},
-     ]},
+     "models": _cloud_models("https://openrouter.ai/api/v1")},
     {"label": "OpenAI", "value": "https://api.openai.com/v1",
-     "models": [
-         {"name": "gpt-5-mini", "note": "经济款 $0.25/$2"},
-         {"name": "gpt-5.2", "note": "旗舰 $1.75/$14"},
-     ]},
+     "models": _cloud_models("https://api.openai.com/v1")},
 ]
 
 
@@ -299,15 +286,8 @@ class OpenAICompatClient:
     def describe_image(self, image_path, vl_model=None):
         import base64
         from backend import imgdecode
-        if imgdecode.needs_jpeg_transcode(image_path):
-            raw = imgdecode.jpeg_bytes(image_path)
-            mime = "jpeg"
-        else:
-            with open(image_path, "rb") as f:
-                raw = f.read()
-            ext = image_path.rsplit(".", 1)[-1].lower()
-            mime = {"jpg": "jpeg", "jpeg": "jpeg", "png": "png", "webp": "webp",
-                    "gif": "gif", "bmp": "bmp"}.get(ext, "jpeg")
+        # 统一等比预缩放到长边 <= 1024px（不改动原图），大幅降低云端视觉 API 的 token 消耗与上传耗时
+        raw, mime = imgdecode.resized_jpeg_bytes(image_path, max_side=1024, quality=85)
         b64 = base64.b64encode(raw).decode("ascii")
         content = [
             {"type": "text", "text":
@@ -364,6 +344,24 @@ def list_remote_models(base=None, key=""):
         return {"ok": False, "error": http_error_detail(e)}
     except Exception as e:
         return {"ok": False, "error": str(e)[:200]}
+
+
+def list_remote_models_cached(base=None, key="", force=False, ttl_secs=86400):
+    """拉取并按 24h TTL 缓存 OpenAI 兼容端点的模型列表，按 chat / embed 能力分组返回。
+
+    缓存写入 settings 表（绝不保存 API Key）；force=True 强制刷新。
+    """
+    from worker.models import remote_catalog
+
+    target = (base or api_base()).strip().rstrip("/")
+    return remote_catalog.fetch_and_cache_models(
+        target,
+        fetcher=lambda b: list_remote_models(b, key),
+        get_setting=db.get_setting,
+        set_setting=db.set_setting,
+        force=bool(force),
+        ttl_secs=ttl_secs,
+    )
 
 
 def detect_local():

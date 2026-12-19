@@ -254,24 +254,49 @@ class OllamaClient:
     def __init__(self, host=None):
         self.host = host or db.get_setting("ollama_host", DEFAULT_HOST).rstrip("/")
 
-    # 状态探测缓存：在线结果 30s TTL；离线结果只缓存 5s——刚启动 Ollama
-    # 最多 5s 后应用就能感知（原来 30s，用户感觉"一直连不上"）。
+    # 状态探测缓存：在线结果 30s TTL；离线结果 3s TTL + 单飞锁（避免并发 RPC 重复轰炸 Ollama）
     _status_cache = {}
+    _status_lock = threading.Lock()
     # 模型列表缓存（被 chat_model / has_model 共用，避免每次 HTTP /api/tags）
     _models_cache = {}  # {host: (ts, [models] or None)}
 
+    @staticmethod
+    def _local_port_open(host, timeout=0.15):
+        """对本机 loopback 地址做极速 TCP 探活，规避 Windows 2s+ SYN 重试卡顿。"""
+        try:
+            from urllib.parse import urlparse
+            u = urlparse(host)
+            h = (u.hostname or "").lower()
+            if h not in ("127.0.0.1", "localhost", "::1"):
+                return True
+            port = u.port or (443 if u.scheme == "https" else 80)
+            import socket
+            with socket.create_connection((h, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+        except Exception:
+            return True
+
     def status(self, fresh=False):
         """返回服务与模型信息（含大小）；未运行时 running=False。
-        在线结果缓存 30s，离线结果仅缓存 1.5s，避免刚启动或刚加载完模型被旧缓存误杀。"""
+        在线结果缓存 30s，离线结果缓存 3s，并加单飞锁避免切页时并发重复请求 Ollama。"""
         if not fresh:
             cached = self._status_cache.get(self.host)
             if cached:
-                ttl = 30 if cached[1].get("running") else 1.5
+                ttl = 30 if cached[1].get("running") else 3.0
                 if time.time() - cached[0] < ttl:
                     return cached[1]
-        result = self._status_uncached()
-        self._status_cache[self.host] = (time.time(), result)
-        return result
+        with self._status_lock:
+            if not fresh:
+                cached = self._status_cache.get(self.host)
+                if cached:
+                    ttl = 30 if cached[1].get("running") else 3.0
+                    if time.time() - cached[0] < ttl:
+                        return cached[1]
+            result = self._status_uncached()
+            self._status_cache[self.host] = (time.time(), result)
+            return result
 
     def _list_models(self):
         """查询 Ollama 已安装模型列表，30s 缓存（供 chat_model / has_model 共用）。"""
@@ -289,18 +314,25 @@ class OllamaClient:
 
     def _status_uncached(self):
         """真实探测（不缓存）。"""
+        if not self._local_port_open(self.host):
+            return {"running": False, "version": "", "models": [],
+                    "host": self.host, "chat_model": self.chat_model(),
+                    "embed_model": self.embed_model(),
+                    "chat_ready": False, "embed_ready": False}
         try:
             s = _session_for(self.host)
             r = s.get(f"{self.host}/api/tags", timeout=(1.0, 3.0))
             r.raise_for_status()
             data = r.json()
             models = [m["name"] for m in data.get("models", [])]
+            # 顺手回填 _models_cache，避免下方 chat_model() 再多发一次重复 /api/tags 请求
+            self._models_cache[self.host] = (time.time(), models)
             model_info = {m["name"]: {"size": m.get("size", 0),
                                       "modified": m.get("modified_at", "")}
                           for m in data.get("models", [])}
             version = ""
             try:
-                version = s.get(f"{self.host}/api/version", timeout=(2, 2)).json().get("version", "")
+                version = s.get(f"{self.host}/api/version", timeout=(0.8, 1.5)).json().get("version", "")
             except Exception:
                 pass
             chat = self.chat_model()
@@ -618,30 +650,36 @@ class OllamaClient:
         raw = imgdecode.resized_jpeg_bytes(image_path, max_side=max_side)
         b64 = base64.b64encode(raw).decode("ascii")
         s = _session_for(self.host)
-        r = s.post(
-            f"{self.host}/api/chat",
-            json={
-                "model": vl_model,
-                "messages": [{
-                    "role": "user",
-                    "content": (
-                        "请分析这张图片，严格按以下两部分输出，不要多余内容：\n"
-                        "描述：用一两句话客观描述图片内容、场景和主体\n"
-                        "文字：逐字转录图中所有可见文字（含中文/英文/数字），没有文字则写「无」"
-                    ),
-                    "images": [b64],
-                }],
-                "stream": False,
-                "think": False,
-                "options": {"temperature": 0.1, "num_predict": 300},
-                "keep_alive": get_index_perf_config().get("index_keep_alive") or self._keep_alive(),
-            },
-            timeout=(5, 300),
-        )
+        payload = {
+            "model": vl_model,
+            "messages": [{
+                "role": "user",
+                "content": (
+                    "请分析这张图片，严格按以下两部分输出，不要多余内容：\n"
+                    "描述：用一两句话客观描述图片内容、场景和主体\n"
+                    "文字：逐字转录图中所有可见文字（含中文/英文/数字），没有文字则写「无」"
+                ),
+                "images": [b64],
+            }],
+            "stream": False,
+            "think": False,
+            "options": {"temperature": 0.1, "num_predict": 300},
+            "keep_alive": get_index_perf_config().get("index_keep_alive") or self._keep_alive(),
+        }
+        r = s.post(f"{self.host}/api/chat", json=payload, timeout=(5, 300))
         try:
             r.raise_for_status()
         except requests.HTTPError as e:
-            raise requests.HTTPError(http_error_detail(e)) from e
+            if "think" in payload and e.response is not None and e.response.status_code == 400:
+                # 老版本/不支持 think 的视觉模型：去掉参数重试一次（与 chat() 行为一致）
+                payload.pop("think")
+                r = s.post(f"{self.host}/api/chat", json=payload, timeout=(5, 300))
+                try:
+                    r.raise_for_status()
+                except requests.HTTPError as e2:
+                    raise requests.HTTPError(http_error_detail(e2)) from e2
+            else:
+                raise requests.HTTPError(http_error_detail(e)) from e
         msg = r.json()["message"]
         content = (msg.get("content") or "").strip()
         desc, ocr = content, ""

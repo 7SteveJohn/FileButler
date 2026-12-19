@@ -111,28 +111,31 @@ def totals():
 
 
 def _cand_sql(select):
-    """候选集 SQL 片段（受支持格式 + 体积在限内 + 没抽过/已变化/解析版本过期）。
+    """候选集 SQL 片段（受支持格式 + 体积在限内 + 落在 AI 精选目录内 + 没抽过/已变化/解析版本过期）。
 
     plan() 只要个数、_run() 要取行，两处共用同一个谓词，避免计数与实际索引口径漂移。
     parse_ver 用 IS NOT 而非 <>：存量行该列为 NULL 时 <> 判 NULL 不命中，
     IS NOT 对 NULL 也返回真，正好让旧解析的正文按新管线重抽一遍。
     """
+    from backend import ai_scope
     exts = sorted(parsers.SUPPORTED)
     marks = ",".join("?" * len(exts))
-    # 只拼占位符，不拼用户数据（同 fileindex.search 的做法）
+    scope_clause, scope_params = ai_scope.sql_scope_clause("f.path")
+    # 只拼占位符，不拼用户数据（同 fileindex.search 的做法）；+f.size 禁用 idx_fi_size 强制走 path 范围索引
     sql = ("SELECT " + select + " FROM file_index f "
            "LEFT JOIN doc_content_state s ON s.path = f.path "
-           "WHERE f.ext IN (" + marks + ") AND f.size > 0 AND f.size <= ? "
+           "WHERE " + scope_clause + " "
+           "AND f.ext IN (" + marks + ") AND +f.size > 0 AND +f.size <= ? "
            "AND (s.path IS NULL OR s.mtime <> f.mtime OR s.size <> f.size "
            "OR s.parse_ver IS NOT ?)")
-    return sql, tuple(exts) + (MAX_FILE_BYTES, parsers.parse_ver())
+    return sql, scope_params + tuple(exts) + (MAX_FILE_BYTES, parsers.parse_ver())
 
 
 def _candidates(conn, limit=None):
     """待索引候选。limit 按剩余预算截断：真机 68 万行的库里候选有 40 万条，
     而预算只吃得下 5 万，全量物化实测 692ms / ~55MB，纯属白读。"""
     sql, params = _cand_sql("f.path AS path, f.size AS size, f.mtime AS mtime")
-    sql += " ORDER BY f.mtime DESC"
+    sql += " ORDER BY f.mtime DESC, f.path ASC"
     if limit is not None:
         sql += " LIMIT ?"
         params = params + (max(0, int(limit)),)
@@ -351,6 +354,10 @@ def _run(cb):
                     batch = 0
                     _prog.update({"ok": ok, "failed": failed, "body_bytes": body_bytes})
                     cb("indexing", done, n, os.path.basename(path))
+                    # 长批次定期复查磁盘红线，避免写满数据盘
+                    if db.is_disk_critical():
+                        cb("paused", done, n, "数据盘剩余空间不足，已暂停正文索引")
+                        break
             conn.commit()
             # 候选已按预算截断，循环里那次判断再也撞不上；这里按实际条件补一次，
             # 否则「已达预算上限」的提示会丢

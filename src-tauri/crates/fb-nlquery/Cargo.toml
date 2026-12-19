@@ -1,0 +1,11 @@
+[package]
+name = "fb-nlquery"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+chrono.workspace = true
+pinyin.workspace = true

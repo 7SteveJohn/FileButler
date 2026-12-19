@@ -12,6 +12,7 @@ frontend/dist/
 # 临时验证目录——一律不入库。
 dist*/
 build*/
+src-tauri/target/
 installer/
 output/
 _archive/

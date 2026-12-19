@@ -35,7 +35,8 @@ _dl_prog = {"downloading": False, "pct": 0, "done_bytes": 0, "total_bytes": 0,
 
 
 def model_dir():
-    return os.path.join(db.get_data_dir(), "models", "reranker")
+    from backend.knowledge import model_paths
+    return model_paths.resolve_model_subdir("reranker", list(_FILES.values()))
 
 
 def _model_path(name):
@@ -135,19 +136,24 @@ def _download_run():
                          "finished_at": time.time()})
 
 
-def delete_model():
-    """删除模型文件（磁盘回收）；已加载的会话置失败位后重建即可，不需重启。"""
+def unload_model():
+    """仅释放内存中的 ONNX 会话与句柄（不删文件，供搬迁模型目录前调用）。"""
     global _sess, _tok, _failed, _load_error
-    for key in _FILES:
-        try:
-            os.remove(_model_path(key))
-        except OSError:
-            pass
     with _lock:
         _sess = None
         _tok = None
         _failed = False
         _load_error = ""
+
+
+def delete_model():
+    """删除模型文件（磁盘回收）；已加载的会话置失败位后重建即可，不需重启。"""
+    unload_model()
+    for key in _FILES:
+        try:
+            os.remove(_model_path(key))
+        except OSError:
+            pass
     return {"ok": True}
 
 

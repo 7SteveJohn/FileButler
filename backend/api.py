@@ -13,7 +13,10 @@ import threading
 import time
 from urllib.parse import quote as _urlquote
 
-import webview
+try:
+    import webview
+except ImportError:
+    webview = None
 
 from backend import contentindex, db, fileindex
 from backend.core import classifier, cleanup, dedupe, executor, planner, rules as rules_mod, scanner
@@ -183,8 +186,9 @@ class Api:
         db.init_db()
         self.watch_engine = None
         self.thumb = ThumbServerHolder()
-        # dir_tree 5s 缓存：[last_compute_ts, valid, result]
+        # dir_tree 缓存：[last_compute_ts, valid, result] + 全量父目录→子目录懒加载索引
         self._dir_tree_cache = [0.0, False, {"tree": []}]
+        self._dir_tree_children_map = {}
         self._space_cache = {}   # root -> (ts, result)（space_analysis 缓存）
         self._swr_lock = threading.Lock()
         self._swr_running = set()  # stale-while-revalidate 单飞标记
@@ -194,6 +198,9 @@ class Api:
         self._win_maximized = False  # 最大化状态（由 pywebview 事件维护）
         self._scan_stop = threading.Event()  # 恢复备份/搬迁前叫停全量扫描
         self._img_desc_stop = threading.Event()  # 随时停止后台图片语义描述
+        self._clip_idx_stop = threading.Event()  # 随时停止后台 Chinese-CLIP 图片建库
+        self._clip_idx_running = False
+        self._clip_idx_prog = {"running": False, "i": 0, "n": 0, "name": ""}
         self._scan_thread = None     # 在飞的全量扫描线程（配合 _scan_stop 等它退出）
         self._quit_handler = None    # main.py 注入：退出应用（自动更新装完后用）
         self._hotkey_handler = None  # main.py 注入：Win32 全局热键控制器 apply(enabled, combo)
@@ -303,6 +310,12 @@ class Api:
         # 提前探好等前端 get_status 时 30s 缓存已热，首屏不等
         threading.Thread(target=self._warm_status, daemon=True,
                          name="fb-warm-status").start()
+        # 轻量常驻内存文件名索引：后台流式加载，加载完成后自动从内存瞬算目录树并推送前端
+        try:
+            from backend.memindex import mem_index as _mem_idx
+            _mem_idx.load_async(on_ready=self._on_memindex_ready)
+        except Exception as e:
+            print("[start] memindex load skipped:", e)
 
         def after_scan():
             # 文件总索引就绪后：再次清理孤儿 KB（rescan 可能删除过时的 auto 根）
@@ -310,9 +323,8 @@ class Api:
                 fileindex.cleanup_orphan_kb_folders()
             except Exception:
                 pass
-            # 文件总索引就绪后：同步 auto 知识库文件夹并做首轮索引
+            # 文件总索引就绪后：仅在用户主动开启 auto_kb 时增量索引已有知识源，绝不擅自添加系统目录
             try:
-                indexer.sync_auto_folders()
                 if self._auto_kb_enabled():
                     self.index_all_auto_folders()
                 if self._img_semantic_enabled():
@@ -430,10 +442,12 @@ class Api:
         try:
             if db.get_setting("auto_start_ollama", "1") != "1":
                 return
+            if (db.get_setting("llm_mode", "local") or "local").strip().lower() == "api":
+                return
             running = False
             try:
-                # status() 不抛异常：未运行时返回 running=False（还有 5s 缓存）
-                running = bool(OllamaClient().status().get("running"))
+                # 首次检查强制穿透缓存，避免误判已启动/未启动
+                running = bool(OllamaClient().status(fresh=True).get("running"))
             except Exception:
                 pass
             if running:
@@ -463,11 +477,11 @@ class Api:
             self._ollama_proc = proc
             self._ollama_pid = proc.pid
             _attach_to_job(proc.pid)
-            # 轮询等就绪（最多 20s），就绪后 warm/preload 才有意义
+            # 轮询等就绪（最多 20s），每次强制穿透离线缓存以便秒级感知就绪
             for _ in range(40):
                 time.sleep(0.5)
                 try:
-                    if OllamaClient().status().get("running"):
+                    if OllamaClient().status(fresh=True).get("running"):
                         self._emit("ollama_ready", {})   # 前端收到后重拉 get_status，离线态自动转在线
                         return
                 except Exception:
@@ -495,21 +509,41 @@ class Api:
         except Exception:
             pass
 
+    def _on_memindex_ready(self, _count=0):
+        """内存索引加载完成后，零磁盘 IO 瞬算目录树、持久化轻量快照并通知前端静默刷新。"""
+        import re as _re
+        import time as _t
+        import json as _json
+        try:
+            result = self._dir_tree_compute(_re)
+            if result.get("tree"):
+                self._dir_tree_cache[0] = _t.time()
+                self._dir_tree_cache[1] = True
+                self._dir_tree_cache[2] = result
+                try:
+                    db.set_setting(
+                        "dir_tree_snapshot_v2",
+                        _json.dumps(result["tree"], ensure_ascii=False, separators=(",", ":")),
+                    )
+                except Exception:
+                    pass
+                self._emit("dir_tree_ready", result)
+        except Exception as e:
+            print("[dir_tree] memindex refresh skipped:", e)
+
     def _warm_caches(self):
-        """后台预热 dir_tree / space_analysis 聚合缓存 + FTS 索引页
-        （FTS 冷读取首次搜索可到秒级，预热后毫秒级）。"""
+        """后台预热聚合缓存：绝不与正在流式加载的 mem_index 争抢机械盘磁头。"""
+        import time as _t
         self._lower_thread_priority()
+        from backend.memindex import mem_index as _mem_idx
+        # 若 mem_index 正在后台加载，礼让等待其完成后直接复用内存（最多等 60s）
+        waited = 0
+        while _mem_idx.is_loading() and waited < 60:
+            _t.sleep(1.0)
+            waited += 1
         try:
-            conn = db.get_conn()
-            try:
-                conn.execute("SELECT 1 FROM file_fts LIMIT 2000").fetchall()
-                conn.execute("SELECT 1 FROM file_fts WHERE file_fts MATCH 'e' LIMIT 200").fetchall()
-            finally:
-                conn.close()
-        except Exception:
-            pass
-        try:
-            self.dir_tree()
+            if _mem_idx.is_ready() and not self._dir_tree_cache[1]:
+                self._on_memindex_ready()
         except Exception:
             pass
         try:
@@ -545,18 +579,26 @@ class Api:
             print("auto_kb error:", e)
 
     def _auto_img_hook(self, paths):
-        if not self._img_semantic_enabled():
-            return
+        # 1. 本地轻量 Chinese-CLIP 实时增量入库（后台新增图片礼让空闲并顺带做免费 WinOCR）
         try:
-            imgsearch.describe_files(paths)
+            from backend.knowledge import clip_img
+            if clip_img.active():
+                clip_img.index_images(paths, skip_noisy=True, respect_idle=True, with_ocr=True)
         except Exception as e:
-            print("auto_img error:", e)
+            print("auto_clip_img error:", e)
+        # 2. 旧版 7B 图片语义描述（仅显式启用时）
+        if self._img_semantic_enabled():
+            try:
+                imgsearch.describe_files(paths, skip_noisy=True)
+            except Exception as e:
+                print("auto_img error:", e)
 
     def _auto_removed_hook(self, path):
         try:
             indexer.remove_kb_file(path)
             db.remove_img(path)
             db.img_vec_index.invalidate()
+            db.remove_clip_img(path)
             db.sync_path_removed(path)
         except Exception:
             pass
@@ -572,12 +614,10 @@ class Api:
             pass
 
     def index_all_auto_folders(self):
-        """首轮索引全部 auto 知识库文件夹（后台）。"""
+        """后台依次增量索引全部已添加的知识库文件夹。"""
         def worker():
             try:
                 for f in indexer.list_folders():
-                    if f.get("source") != "auto":
-                        continue
                     self._emit("kb_index_start", {"folder_id": f["id"], "auto": True})
 
                     def cb(stage, i, n, detail, fid=f["id"]):
@@ -601,7 +641,12 @@ class Api:
         def worker():
             self._lower_thread_priority()
             try:
-                paths = imgsearch.pending_images()
+                vl_ok = False
+                try:
+                    vl_ok = bool(imgsearch.vl_ready())
+                except Exception:
+                    vl_ok = False
+                paths = imgsearch.pending_images(include_ocr_only=vl_ok)
                 if not paths:
                     self._emit("img_desc_done", {"described": 0, "pending": 0})
                     return
@@ -610,12 +655,14 @@ class Api:
                 def cb(i, n, name):
                     self._emit("img_desc_progress", {"i": i, "n": n, "name": name})
 
-                result = imgsearch.describe_files(paths, cb, cancel=self._img_desc_stop)
+                result = imgsearch.describe_files(paths, cb, cancel=self._img_desc_stop, skip_noisy=True)
                 self._emit("img_desc_done", result)
             except Exception as e:
                 self._emit("img_desc_error", str(e))
 
-        threading.Thread(target=worker, daemon=True, name="fb-img-desc").start()
+        t = threading.Thread(target=worker, daemon=True, name="fb-img-desc")
+        self._img_desc_thread = t
+        t.start()
         return {"started": True}
 
     def stop_img_describe(self):
@@ -667,9 +714,16 @@ class Api:
 
     def _stop_background_writers(self):
         """恢复备份/搬迁数据目录前停掉所有会写库的后台任务：
-        watcher（含在飞的自动知识库/图片钩子线程）、全量扫描、内容索引。
-        这些任务写库到一半时覆盖/复制库文件，会产生撕裂副本。"""
+        watcher（含在飞的自动知识库/图片钩子线程）、全量扫描、内容索引、
+        Chinese-CLIP 建库、7B 图片描述以及手动知识库索引任务。"""
         self._scan_stop.set()
+        self._clip_idx_stop.set()
+        self._img_desc_stop.set()
+        for ev in list(self._kb_cancel.values()):
+            try:
+                ev.set()
+            except Exception:
+                pass
         try:
             contentindex.stop()
         except Exception:
@@ -679,9 +733,13 @@ class Api:
                 self.watch_engine.stop()  # 内部会等在飞的钩子线程收尾
             except Exception:
                 pass
-        t = self._scan_thread
-        if t and t.is_alive():
-            t.join(timeout=15)
+        for t in (
+            self._scan_thread,
+            getattr(self, "_clip_idx_thread", None),
+            getattr(self, "_img_desc_thread", None),
+        ):
+            if t and t.is_alive():
+                t.join(timeout=15)
         self._scan_stop.clear()
 
     def _restart_watch_engine(self):
@@ -898,7 +956,7 @@ class Api:
             "auto_start_ollama": db.get_setting("auto_start_ollama", "1") == "1",
             "stop_ollama_on_exit": db.get_setting("stop_ollama_on_exit", "1") == "1",
             "img_semantic": db.get_setting("img_semantic", "0") == "1",
-            "library": self._lib_stats_or_none(),
+            "library": None if db._V2_MULTI_DB_DIR else self._lib_stats_or_none(),
             "thumb_base": self.thumb.base_url(),
             "watching": len(fileindex.enabled_root_paths()),
             "llm": llm_mod.provider_summary(),
@@ -906,6 +964,8 @@ class Api:
 
     def pick_folder(self):
         """系统文件夹选择对话框。"""
+        if webview is None or self._window is None:
+            return None
         result = self._window.create_file_dialog(webview.FOLDER_DIALOG)
         if result and len(result) > 0:
             return str(result[0])
@@ -1023,7 +1083,7 @@ class Api:
     # pywebview 每次启动用随机端口伺服前端，localStorage 的 origin 每次都变，
     # 前端偏好必须存后端。前端仍可写 localStorage 做即时缓存。
 
-    _UI_STATE_KEYS = {"theme", "last_view", "sider_collapsed", "view_mode", "onboarded", "lang"}
+    _UI_STATE_KEYS = {"theme", "last_view", "sider_collapsed", "view_mode", "onboarded", "lang", "index_mode"}
 
     def get_ui_state(self):
         out = {}
@@ -1248,15 +1308,35 @@ class Api:
         counts["saved_searches"] = added
         return {"ok": True, "counts": counts}
 
-    def quick_search(self, query, limit=8):
-        """快速唤起（Ctrl+K/热键）专用搜索：纯文本 FTS，无计数、毫秒返回。
-        命中按 FTS5 bm25 相关度排（file_fts.rank 升序，同 Files 页相关度排序）。
-        短词/无 FTS 时退回常规搜索。
-        不走 browse_files 的全量计数——
-        常见子串在 85 万行上全量 COUNT 实测 900ms+，是即搜体验的最大延迟源。"""
-        text = (query or "").strip()
+    def quick_search(self, query, limit=8, disabled_chips=None):
+        """快速唤起（Ctrl+K/热键）专用搜索：优先走常驻内存文件名索引（1~5ms），
+        并实时解析自然语言大白话条件返回理解胶囊；未就绪时回退 SQLite FTS / LIKE。"""
+        from backend import nlquery
+        from backend.memindex import mem_index
+        raw = (query or "").strip()
         try:
-            if len(text) >= 3 and fileindex._fts_available():
+            parsed = nlquery.parse_natural_query(raw, disabled_chips=disabled_chips)
+            text = parsed["text"]
+            f = parsed["filters"]
+            chips = parsed["chips"]
+
+            if mem_index.is_ready():
+                mt_from = f.get("mtime_from")
+                if f.get("days") and mt_from is None:
+                    mt_from = time.time() - f["days"] * 86400
+                r = mem_index.quick_search(
+                    text=text, exts=f.get("exts"), min_size=f.get("min_size"),
+                    max_size=f.get("max_size"), mtime_from=mt_from,
+                    mtime_to=f.get("mtime_to"), path_sub=f.get("path_sub"),
+                    category=f.get("category"), limit=int(limit),
+                )
+                if r is not None:
+                    return {"items": r["items"], "total": r["total"],
+                            "parsed_chips": chips, "parsed_text": text}
+
+            # 回退 SQLite：纯长文本走 FTS 快路径，带结构化条件/短词走 fileindex.search
+            if (len(text) >= 3 and not nlquery.has_active_filters(f)
+                    and fileindex._fts_available()):
                 q = '"' + text.replace('"', '""') + '"'
                 conn = db.get_conn()
                 try:
@@ -1268,13 +1348,17 @@ class Api:
                         (q, int(limit))).fetchall()
                 finally:
                     conn.close()
-                return {"items": [dict(r) for r in rows], "total": -1}
-            # 退路：短词 LIKE / 无 FTS
-            r = fileindex.search(query=text or None, limit=limit, sort_by="mtime")
-            return {"items": r["items"], "total": r["total"]}
+                return {"items": [dict(r) for r in rows], "total": -1,
+                        "parsed_chips": chips, "parsed_text": text}
+            r = fileindex.search(query=raw or None, limit=int(limit),
+                                 sort_by="relevance" if text else "mtime",
+                                 disabled_chips=disabled_chips)
+            return {"items": r["items"], "total": r["total"],
+                    "parsed_chips": r.get("parsed_chips", chips),
+                    "parsed_text": r.get("parsed_text", text)}
         except Exception as e:
             print("quick_search fallback:", e)
-            return {"items": [], "total": 0}
+            return {"items": [], "total": 0, "parsed_chips": [], "parsed_text": ""}
 
     # ---------- 整理引擎 ----------
 
@@ -1491,11 +1575,16 @@ class Api:
         results = []
         for p in paths:
             try:
+                was_dir = os.path.isdir(p)
                 trash.send_to_recycle_bin(p)
                 db.log_operation(batch_id, "trash", p, "回收站")
                 try:
-                    fileindex.remove_file(p)
-                    db.sync_path_removed(p)
+                    if was_dir:
+                        fileindex.remove_under(p)
+                        db.sync_dir_removed(p)
+                    else:
+                        fileindex.remove_file(p)
+                        db.sync_path_removed(p)
                 except Exception:
                     pass
                 results.append({"path": p, "ok": True})
@@ -2448,6 +2537,95 @@ class Api:
 
     # ---------- Rerank（检索结果精排，可选增强） ----------
 
+    # ---------- 本地轻量图文搜索（Chinese-CLIP ONNX，0 GPU） ----------
+
+    def clip_img_status(self):
+        from backend.knowledge import clip_img
+        st = clip_img.status()
+        st["indexing"] = dict(self._clip_idx_prog)
+        return st
+
+    def clip_img_toggle(self, enabled):
+        from backend.knowledge import clip_img
+        clip_img.set_enabled(bool(enabled))
+        return self.clip_img_status()
+
+    def clip_img_download(self):
+        from backend.knowledge import clip_img
+        return clip_img.start_download()
+
+    def clip_img_delete(self):
+        from backend.knowledge import clip_img
+        self._clip_idx_stop.set()
+        clip_img.delete_model()
+        return self.clip_img_status()
+
+    def clip_img_index_now(self):
+        """后台用 Chinese-CLIP 批量编码精选目录内的图片画面（CPU 推理，零 GPU）。
+        pending_images 查询也放在后台线程执行，确保前端点击按钮 <5ms 立即响应。"""
+        from backend.knowledge import clip_img
+        if self._clip_idx_running:
+            return {"ok": True, "already": True}
+        if not clip_img.active():
+            return {"ok": False, "error": "请先下载并启用本地轻量搜图模型"}
+        self._clip_idx_stop.clear()
+        self._clip_idx_running = True
+        self._clip_idx_prog = {"running": True, "i": 0, "n": 0, "name": "正在统计待扫描图片…"}
+
+        def _worker():
+            self._lower_thread_priority()
+            try:
+                paths = clip_img.pending_images(limit=50000)
+                if not paths:
+                    self._emit("clip_img_done", {"indexed": 0, "done": True})
+                    return
+                self._clip_idx_prog = {"running": True, "i": 0, "n": len(paths), "name": ""}
+                self._emit("clip_img_progress", {"i": 0, "n": len(paths), "name": ""})
+
+                def _cb(i, n, name):
+                    self._clip_idx_prog = {"running": True, "i": i, "n": n, "name": name}
+                    self._emit("clip_img_progress", {"i": i, "n": n, "name": name})
+
+                # 用户主动点击「扫描图片画面」：立即全速批量编码（respect_idle=False, with_ocr=False），
+                # 绝不因「仅空闲时索引」动一下鼠标就静默停等 120s，也不被 WinOCR 拖慢 10~30×
+                res = clip_img.index_images(
+                    paths, progress_cb=_cb, cancel=self._clip_idx_stop,
+                    skip_noisy=True, respect_idle=False, with_ocr=False, batch_size=8,
+                )
+                self._emit("clip_img_done", res)
+            except Exception as e:
+                self._emit("clip_img_done", {"error": str(e)})
+            finally:
+                self._clip_idx_running = False
+                self._clip_idx_prog = {"running": False, "i": 0, "n": 0, "name": ""}
+
+        t = threading.Thread(target=_worker, daemon=True, name="fb-clip-index")
+        self._clip_idx_thread = t
+        t.start()
+        return {"ok": True, "started": True}
+
+    def clip_img_stop(self):
+        self._clip_idx_stop.set()
+        return {"ok": True}
+
+    def search_visual_images(self, query, disabled_chips=None, limit=8):
+        """极速本地自然语言搜图片画面（纯 Chinese-CLIP ONNX，~20ms，不走 Ollama）。"""
+        from backend import nlquery
+        from backend.knowledge import clip_img
+        raw = (query or "").strip()
+        if not raw or not clip_img.active():
+            return {"items": [], "active": clip_img.active()}
+        parsed = nlquery.parse_natural_query(raw, disabled_chips=disabled_chips)
+        clean_q = (parsed["text"] or "").strip()
+        if not clean_q:
+            return {"items": [], "active": True}
+        filters = parsed["filters"]
+        has_f = nlquery.has_active_filters(filters)
+        hits = clip_img.search_images(clean_q, k=int(limit) * 2 if has_f else int(limit))
+        if has_f and hits:
+            hits = self._filter_results_by_meta(hits, filters)
+        return {"items": hits[:int(limit)], "active": True}
+
     def rerank_status(self):
         from backend.knowledge import reranker
         return reranker.status()
@@ -2525,35 +2703,164 @@ class Api:
 
     # ---------- 文件总索引（Everything 式，只读） ----------
 
-    def global_search(self, query):
-        """全局搜索：文件名匹配（即时）+ 内容匹配（全盘正文 FTS + 知识库向量 + 图片语义）。"""
-        filename = fileindex.search(query=query, limit=200)
-        q = (query or "").strip()
-        fulltext = contentindex.search(q, limit=8) if q else {"results": []}
-        content = rag.search(q, k=6) if q else {"mode": "vector", "results": [], "images": []}
-        # 两路按文件 RRF 融合（P1 遗留顺手项）：旧逻辑「正文 FTS 恒排知识库前」，
-        # 知识库里强命中的文件永远被正文的弱命中压住
-        merged = rag.rrf_merge_by_file([fulltext["results"], content.get("results", [])])
+    def _filter_results_by_meta(self, items, filters):
+        """将自然语言解析出的时间/大小/格式/目录条件下推过滤正文/向量/图片结果。"""
+        from backend import nlquery
+        if not items or not nlquery.has_active_filters(filters):
+            return items
+        # contentindex / rag 返回路径键为 file_path，fileindex / clip 返回 path，统一兼容
+        paths = list({
+            (it.get("file_path") or it.get("path"))
+            for it in items
+            if (it.get("file_path") or it.get("path"))
+        })
+        meta_map = {}
+        if paths:
+            marks = ",".join("?" * len(paths))
+            conn = db.get_conn()
+            try:
+                rows = conn.execute(
+                    "SELECT path, ext, category, size, mtime, photo_time "
+                    f"FROM file_index WHERE path IN ({marks})",
+                    paths,
+                ).fetchall()
+                meta_map = {r["path"]: dict(r) for r in rows}
+            finally:
+                conn.close()
+        out = []
+        for it in items:
+            p = it.get("file_path") or it.get("path") or ""
+            meta = meta_map.get(p) or {"path": p}
+            if nlquery.matches_filters(meta, filters):
+                out.append(it)
+        return out
+
+    def global_search(self, query, disabled_chips=None):
+        """全局搜索：自然语言解析后四路下推（文件名 + 正文 FTS + 知识库向量 + 图片 OCR/描述）。"""
+        from backend import nlquery
+        parsed = nlquery.parse_natural_query(query, disabled_chips=disabled_chips)
+        clean_q = (parsed["text"] or "").strip()
+        filters = parsed["filters"]
+        has_f = nlquery.has_active_filters(filters)
+
+        filename = fileindex.search(query=query, limit=200, disabled_chips=disabled_chips)
+        q_for_content = clean_q or (query or "").strip()
+        fulltext = contentindex.search(
+            q_for_content, limit=24 if has_f else 8
+        ) if q_for_content else {"results": []}
+        content = rag.search(
+            q_for_content, k=16 if has_f else 6
+        ) if q_for_content else {"mode": "vector", "results": [], "images": []}
+
+        ft_res = self._filter_results_by_meta(fulltext.get("results", []), filters)[:8]
+        kb_res = self._filter_results_by_meta(content.get("results", []), filters)[:6]
+        rag_imgs = self._filter_results_by_meta(content.get("images", []), filters)
+        clip_imgs = []
+        if clean_q:
+            try:
+                from backend.knowledge import clip_img
+                if clip_img.active():
+                    clip_imgs = self._filter_results_by_meta(
+                        clip_img.search_images(clean_q, k=12 if has_f else 6), filters
+                    )
+            except Exception:
+                clip_imgs = []
+        # 合并图片结果：Chinese-CLIP 画面匹配优先，按路径去重
+        img_res = []
+        seen_img = set()
+        for it in clip_imgs + rag_imgs:
+            p = it.get("file_path") or it.get("path") or ""
+            if p and p not in seen_img:
+                seen_img.add(p)
+                img_res.append(it)
+            if len(img_res) >= 8:
+                break
+
+        merged = rag.rrf_merge_by_file([ft_res, kb_res])
         return {"query": query,
+                "parsed_text": clean_q,
+                "parsed_chips": parsed["chips"],
                 "filename": filename,
-                "content": {"mode": "keyword" if fulltext["results"] else content.get("mode"),
+                "content": {"mode": "keyword" if ft_res else content.get("mode"),
                             "results": merged,
-                            "images": content.get("images", []),
+                            "images": img_res,
                             "fulltext_reason": fulltext.get("reason") or ""}}
+
+    def ai_parse_query(self, query):
+        """复杂长句可选 LLM 深度拆解兜底（仅用户主动触发，支持本地模型与云端 API）。"""
+        from backend import nlquery
+        import json as _json
+        import re as _re
+        raw = (query or "").strip()
+        local = nlquery.parse_natural_query(raw)
+        if not raw:
+            return {"ok": False, "error": "搜索词为空", "fallback": local}
+        try:
+            from backend import llm as llm_mod
+            if not llm_mod.chat_available():
+                return {"ok": False, "error": "未配置对话模型，已使用本地解析", "fallback": local}
+            client = llm_mod.get_chat_client()
+            prompt = (
+                "你是文件搜索意图解析器。把用户的一句中文/英文搜文件描述转成严格 JSON（不要输出其他文字）：\n"
+                '{"keywords":"核心文件名或内容关键词(空格分隔)","exts":["pdf"],'
+                '"category":"图片|视频|音频|文档|压缩包|代码|空字符串",'
+                '"min_size_mb":null,"max_size_mb":null,"days":null,"path_sub":""}\n'
+                "规则：未提及的字段填 null 或空字符串/空数组；days 为最近天数整数。\n"
+                f"用户输入：{raw}"
+            )
+            reply = client.chat([{"role": "user", "content": prompt}])
+            m = _re.search(r"\{[\s\S]*\}", reply or "")
+            if not m:
+                return {"ok": False, "error": "模型未返回有效结构", "fallback": local}
+            data = _json.loads(m.group(0))
+            parts = []
+            exts = [str(e).lower().lstrip(".") for e in (data.get("exts") or []) if e]
+            if exts:
+                parts.append(f"ext:{','.join(exts)}")
+            cat = (data.get("category") or "").strip()
+            if cat and not exts:
+                parts.append(f"cat:{cat}")
+            if data.get("min_size_mb"):
+                parts.append(f"size:>{data['min_size_mb']}mb")
+            if data.get("max_size_mb"):
+                parts.append(f"size:<{data['max_size_mb']}mb")
+            days = data.get("days")
+            if isinstance(days, (int, float)) and days > 0:
+                if days <= 1:
+                    parts.append("dm:today")
+                elif days <= 7:
+                    parts.append("dm:week")
+                elif days <= 31:
+                    parts.append("dm:month")
+                else:
+                    parts.append("dm:year")
+            psub = (data.get("path_sub") or "").strip()
+            if psub:
+                parts.append(f'path:"{psub}"' if " " in psub else f"path:{psub}")
+            kw = (data.get("keywords") or "").strip()
+            if kw:
+                parts.append(kw)
+            suggested = " ".join(parts).strip() or raw
+            parsed_ai = nlquery.parse_natural_query(suggested)
+            return {"ok": True, "suggested_query": suggested,
+                    "parsed": parsed_ai, "raw_json": data}
+        except Exception as e:
+            return {"ok": False, "error": str(e), "fallback": local}
 
     def browse_files(self, query=None, category=None, is_image=None, offset=0, limit=200,
                      sort_by="mtime", sort_order="desc", tag_ids=None,
-                     mtime_from=None, mtime_to=None):
+                     mtime_from=None, mtime_to=None, disabled_chips=None):
         """分页浏览文件总索引。mtime_from/to 为修改时间区间（epoch 秒，左闭右开）。"""
         try:
             return fileindex.search(query=query or None, category=category or None,
                                     is_image=is_image or None, offset=offset, limit=limit,
                                     sort_by=sort_by, sort_order=sort_order, tag_ids=tag_ids,
-                                    mtime_from=mtime_from, mtime_to=mtime_to)
+                                    mtime_from=mtime_from, mtime_to=mtime_to,
+                                    disabled_chips=disabled_chips)
         except Exception as e:
             # 临时状态（如 FTS 触发器异常）返回空结果，不弹错
             print(f"browse_files fallback: {e}")
-            return {"items": [], "total": 0}
+            return {"items": [], "total": 0, "parsed_chips": [], "parsed_text": ""}
 
     def export_csv(self, query=None, category=None, sort_by="mtime", sort_order="desc"):
         """当前筛选结果导出 CSV（utf-8-sig BOM，Excel 直接打开不乱码）。"""
@@ -2583,120 +2890,313 @@ class Api:
     def watch_roots(self):
         return {"roots": fileindex.list_roots(only_enabled=False)}
 
+    # ---------- AI 语义层「精准圈地」作用域 ----------
+
+    def get_ai_scope(self):
+        """获取 AI 语义层精选目录配置、待处理文档/图片数与预计耗时。"""
+        from backend import ai_scope
+        return ai_scope.scope_overview()
+
+    def set_ai_scope(self, dirs):
+        """保存 AI 语义层精选目录列表（仅影响正文/图片语义范围，不自动向知识库塞目录）。"""
+        from backend import ai_scope
+        ai_scope.set_scope_dirs(dirs)
+        return ai_scope.scope_overview()
+
+    def reset_ai_scope(self):
+        """恢复默认 AI 语义精选范围（不自动向知识库塞目录）。"""
+        from backend import ai_scope
+        ai_scope.set_scope_dirs(None)
+        return ai_scope.scope_overview()
+
+    def pick_ai_scope_dir(self):
+        """弹出文件夹选择框并追加到 AI 语义层精选目录（不自动向知识库塞目录）。"""
+        folder = self.pick_folder()
+        if not folder:
+            return {"cancelled": True}
+        from backend import ai_scope
+        cur = ai_scope.get_scope_dirs()
+        cur.append(folder)
+        ai_scope.set_scope_dirs(cur)
+        return {"cancelled": False, "overview": ai_scope.scope_overview()}
+
     # ---------- 目录树 + 搜索历史 ----------
 
+    def _dir_tree_skeleton(self):
+        """毫秒级盘符骨架（仅首次升级冷启动且内存索引仍在加载时兜底返回，绝不白屏转圈）。"""
+        conn = db.get_conn()
+        try:
+            roots = [r["path"] for r in conn.execute(
+                "SELECT path FROM watch_roots WHERE enabled=1").fetchall()]
+        finally:
+            conn.close()
+        drives = sorted({
+            os.path.splitdrive(os.path.abspath(r))[0].upper()
+            for r in roots if len(r) >= 2 and r[1] == ":" and r[0].isalpha()
+        })
+        return {
+            "tree": [
+                {"name": drv, "path": drv, "files": 0, "size": 0,
+                 "children": [], "has_children": True}
+                for drv in drives
+            ],
+            "pending": True,
+        }
+
     def dir_tree(self):
-        """按父目录聚合 file_index 生成目录树（每目录含文件数与占用大小）。
-        file_index 是绝对路径（带盘符如 C:\\Users\\...），第一层是盘符节点
-        （'C:'、'D:'），盘符节点的 files/size 递归累加其下所有子目录。
-        相对路径（无盘符前缀，如历史冒烟残留 'test/xx.txt'）跳过，不入树。
-        stale-while-revalidate：83 万文件聚合 2-5s（机械盘），缓存过期时
-        立即返回旧值、后台重算——切到文件页永远秒开，树在几秒后自动更新。"""
+        """按父目录聚合生成目录树（每目录含递归累加文件数与占用大小）。
+
+        性能保证（百万级机械盘零卡死）：
+        1. 命中 120s 内存缓存 → <1ms 返回；
+        2. 内存索引 mem_index 已就绪 → 直接从内存聚合（~100ms，零磁盘 IO），并持久化轻量快照；
+        3. mem_index 仍在后台加载 → 优先秒回上次持久化快照（<5ms），无快照时秒回盘符骨架
+           (pending=True)，绝不再起第二条全表 SQL 扫描互抢磁盘；加载完成后经 dir_tree_ready 自动推送。
+        4. 首屏仅下发前 3 层（每层按文件数保留 Top 60 再自然排序，JSON ~80KB），更深目录通过
+           dir_tree_children(parent_path) 毫秒懒加载，彻底消除几十 MB JSON 拖死 WebView2 IPC。
+        """
+        import json as _json
         import re as _re
         import time as _t
+        from backend.memindex import mem_index
+
         cache = self._dir_tree_cache
         now = _t.time()
         if cache[1] and now - cache[0] < 120:
             return cache[2]
         if cache[1]:
-            # 有旧值：立即返回，后台刷新（单飞防重入）
-            with self._swr_lock:
-                if "dir_tree" in self._swr_running:
-                    return cache[2]
-                self._swr_running.add("dir_tree")
+            if mem_index.is_ready():
+                with self._swr_lock:
+                    if "dir_tree" in self._swr_running:
+                        return cache[2]
+                    self._swr_running.add("dir_tree")
 
-            def recompute():
-                try:
-                    result = self._dir_tree_compute(_re)
-                    cache[0] = _t.time()
-                    cache[1] = True
-                    cache[2] = result
-                except Exception:
-                    pass
-                finally:
-                    with self._swr_lock:
-                        self._swr_running.discard("dir_tree")
+                def recompute():
+                    try:
+                        self._on_memindex_ready()
+                    finally:
+                        with self._swr_lock:
+                            self._swr_running.discard("dir_tree")
 
-            threading.Thread(target=recompute, daemon=True, name="fb-swr-dirtree").start()
+                threading.Thread(target=recompute, daemon=True, name="fb-swr-dirtree").start()
             return cache[2]
+
+        # 内存索引未就绪时：优先秒回上次持久化快照，其次秒回盘符骨架，绝不并发全表扫大库
+        if not mem_index.is_ready():
+            try:
+                snap_raw = db.get_setting("dir_tree_snapshot_v2", "")
+                if snap_raw:
+                    snap_tree = _json.loads(snap_raw)
+                    if isinstance(snap_tree, list) and snap_tree:
+                        return {"tree": snap_tree, "stale": True,
+                                "pending": mem_index.is_loading()}
+            except Exception:
+                pass
+            if mem_index.is_loading():
+                return self._dir_tree_skeleton()
+
         result = self._dir_tree_compute(_re)
-        cache[0] = now
-        cache[1] = True
-        cache[2] = result
+        if result.get("tree"):
+            cache[0] = now
+            cache[1] = True
+            cache[2] = result
+            try:
+                db.set_setting(
+                    "dir_tree_snapshot_v2",
+                    _json.dumps(result["tree"], ensure_ascii=False, separators=(",", ":")),
+                )
+            except Exception:
+                pass
         return result
 
-    def _dir_tree_compute(self, _re):
+    def dir_tree_children(self, parent_path):
+        """懒加载任意深层目录的直接子目录（<1ms 内存查表；冷启动未就绪时走 path 索引兜底）。"""
         import re as _re
-        import time as _t
-        import os as _os
+        if not parent_path:
+            return {"children": []}
+        key = os.path.normcase(str(parent_path).strip().rstrip("\\/"))
+        cmap = getattr(self, "_dir_tree_children_map", None) or {}
+        if key in cmap:
+            return {"children": cmap[key]}
+        from backend.memindex import mem_index
+        if mem_index.is_ready():
+            self._dir_tree_compute(_re)
+            cmap = getattr(self, "_dir_tree_children_map", None) or {}
+            return {"children": cmap.get(key, [])}
+        # 尚未建好内存表时（刚打开使用快照），用 path 范围索引秒查该目录直接子目录
+        try:
+            from backend import ai_scope
+            base = str(parent_path).strip().rstrip("\\/")
+            d_clause, d_params = ai_scope.sql_dir_clause("path", base + "\\")
+            plen = len(base) + 1
+            conn = db.get_conn()
+            try:
+                rows = conn.execute(
+                    f"SELECT path, size FROM file_index WHERE {d_clause} LIMIT 50000",
+                    d_params,
+                )
+                sub_agg = {}
+                sub_has_grand = set()
+                for r in rows:
+                    rel = r["path"][plen:]
+                    pos = rel.find("\\")
+                    if pos <= 0:
+                        continue
+                    cname = rel[:pos]
+                    ck = cname.lower()
+                    e = sub_agg.get(ck)
+                    sz = int(r["size"] or 0)
+                    if e is None:
+                        sub_agg[ck] = [cname, 1, sz]
+                    else:
+                        e[1] += 1
+                        e[2] += sz
+                    if rel.find("\\", pos + 1) > 0:
+                        sub_has_grand.add(ck)
+            finally:
+                conn.close()
+            items = [
+                {"name": v[0], "path": f"{base}\\{v[0]}", "files": v[1], "size": v[2],
+                 "children": [], "has_children": ck in sub_has_grand}
+                for ck, v in sub_agg.items()
+            ]
+            items.sort(key=lambda x: (-x["files"], x["name"].lower()))
+            items = items[:120]
+            items.sort(key=lambda x: x["name"].lower())
+            return {"children": items}
+        except Exception:
+            return {"children": []}
+
+    def _dir_tree_compute(self, _re=None, max_depth=3, per_level=60):
+        import re as _re_mod
+        _re = _re or _re_mod
+        from backend.memindex import mem_index
+
+        dirs = mem_index.dir_stats() if mem_index.is_ready() else None
         conn = db.get_conn()
         try:
-            # 游标迭代代替 fetchall：不把 83 万行一次性搬进 Python 内存
-            rows = conn.execute(
-                "SELECT path, size FROM file_index WHERE path GLOB '[A-Za-z]:*'"
-            )
             watch_roots = [r["path"] for r in conn.execute(
                 "SELECT path FROM watch_roots WHERE enabled=1").fetchall()]
-            dirs = {}
-            for r in rows:
-                path = r["path"]
-                # dirname = 最后一个 \ 之前的部分。盘根下的文件（C:\swapfile.sys）
-                # rfind 落在 "C:" 冒号后（idx==2），此时 dirname 是盘根而非文件本身
-                # ——旧代码在 idx<=2 时取 path 自己，把文件当目录节点塞进了树。
-                idx = path.rfind("\\")
-                d = path[:idx] if idx > 2 else path[:3]
-                e = dirs.setdefault(d, {"files": 0, "size": 0})
-                e["files"] += 1
-                try:
-                    e["size"] += int(r["size"] or 0)
-                except (TypeError, ValueError):
-                    pass  # 脏数据：size 非数字时忽略体积
+            if dirs is None:
+                # 仅在未启用后台 mem_index 加载时回退 SQLite 顺序扫描
+                cur = conn.execute("SELECT path, size FROM file_index")
+                dirs = {}
+                for r in cur:
+                    path = r["path"] or ""
+                    if len(path) < 3 or path[1] != ":" or not path[0].isalpha():
+                        continue
+                    idx = path.rfind("\\")
+                    d = path[:idx] if idx > 2 else path[:3]
+                    e = dirs.get(d)
+                    sz = int(r["size"] or 0)
+                    if e is None:
+                        dirs[d] = {"files": 1, "size": sz}
+                    else:
+                        e["files"] += 1
+                        e["size"] += sz
         finally:
             conn.close()
-        # 把 enabled 监控根（如自动加的 D:\/E:\）也作为 0 文件节点入树，
-        # 这样启动后立刻能看到所有盘根，不必等 rescan 完成
-        for root in watch_roots:
-            r = os.path.normpath(root).rstrip("\\/") + "\\"
-            if r in dirs:
-                continue
-            # 只添加盘根级别（如 'C:\\' 'D:\\'），不递归整个树
-            parts = [p for p in r.replace("\\", "/").split("/") if p]
-            if len(parts) != 1:
-                continue
-            dirs[r] = {"files": 0, "size": 0}
-        nodes = {}
+
+        # 把 enabled 盘符根也作为 0 文件节点入树，保证所有监控盘符可见
+        norm_dirs = {}
         for d, e in dirs.items():
+            clean = d.rstrip("\\/")
+            if not clean:
+                continue
+            prev = norm_dirs.get(clean)
+            if prev is None:
+                norm_dirs[clean] = [int(e["files"]), int(e["size"])]
+            else:
+                prev[0] += int(e["files"])
+                prev[1] += int(e["size"])
+        for root in watch_roots:
+            drv = os.path.splitdrive(os.path.normpath(root))[0]
+            if drv and drv not in norm_dirs:
+                parts = [p for p in root.replace("\\", "/").split("/") if p]
+                if len(parts) == 1:
+                    norm_dirs[drv] = [0, 0]
+
+        nodes = {}
+        for d, (fc, sc) in norm_dirs.items():
             parts = [p for p in d.replace("\\", "/").split("/") if p]
             cur = nodes
+            node_ref = None
             for i, p in enumerate(parts):
-                # 关键：cur 永远指向当前层级的"子节点容器"（节点的 _children），
-                # 否则 setdefault 会把 p 错挂到当前节点本身而非 _children 里
-                # 用 \\ 分隔 _dir 与 dirs key 格式一致
-                cur = cur.setdefault(p, {"_dir": "\\".join(parts[:i + 1]),
-                                         "_children": {}})["_children"]
+                full = "\\".join(parts[:i + 1])
+                entry = cur.get(p)
+                if entry is None:
+                    entry = {"_dir": full, "_files": 0, "_size": 0, "_children": {}}
+                    cur[p] = entry
+                node_ref = entry
+                cur = entry["_children"]
+            if node_ref is not None:
+                node_ref["_files"] += fc
+                node_ref["_size"] += sc
+
+        _num_re = _re.compile(r"(\d+)")
+
         def _nat_key(name):
             return [int(tok) if tok.isdigit() else tok.lower()
-                    for tok in _re.split(r"(\d+)", name or "")]
+                    for tok in _num_re.split(name or "")]
 
-        def _to_list(node):
-            out = []
-            for name, sub in node.items():
-                if name == "_dir" or name == "_children":
-                    continue
+        children_map = {}
+
+        def _aggregate_and_build(container, depth):
+            items = []
+            for name, sub in container.items():
                 full = sub["_dir"]
-                children = _to_list(sub["_children"])
-                # 优先用 dirs 精确数据；中间节点（dirs 无此 key）递归累加
-                e = dirs.get(full)
-                if e is None:
-                    e = {"files": sum(c["files"] for c in children),
-                         "size": sum(c["size"] for c in children)}
-                out.append({"name": name, "path": full, "files": e["files"],
-                            "size": e["size"], "children": children})
-            out.sort(key=lambda x: _nat_key(x["name"]))
-            return out
-        # 只保留前 500 个目录，避免树过大
-        tree = _to_list(nodes)
-        return {"tree": tree}
+                sub_children_dict = sub["_children"]
+                child_items = _aggregate_and_build(sub_children_dict, depth + 1) if sub_children_dict else []
+                total_files = sub["_files"] + sum(c[0] for c in child_items)
+                total_size = sub["_size"] + sum(c[1] for c in child_items)
+                has_kids = bool(child_items)
+
+                if has_kids:
+                    # 保留文件数最多的前 150 个直接子目录供任意深度懒加载，再做自然排序
+                    kept_all = child_items
+                    if len(kept_all) > 150:
+                        kept_all = sorted(kept_all, key=lambda x: -x[0])[:150]
+                    kept_all = sorted(kept_all, key=lambda x: _nat_key(x[2]["name"]))
+                    children_map[os.path.normcase(full)] = [
+                        {
+                            "name": c[2]["name"],
+                            "path": c[2]["path"],
+                            "files": c[0],
+                            "size": c[1],
+                            "children": [],
+                            "has_children": c[2]["has_children"],
+                        }
+                        for c in kept_all
+                    ]
+
+                if depth < max_depth:
+                    shown_kids = child_items
+                    if len(shown_kids) > per_level:
+                        shown_kids = sorted(shown_kids, key=lambda x: -x[0])[:per_level]
+                    shown_kids = sorted(shown_kids, key=lambda x: _nat_key(x[2]["name"]))
+                    node_obj = {
+                        "name": name,
+                        "path": full,
+                        "files": total_files,
+                        "size": total_size,
+                        "children": [c[2] for c in shown_kids] if depth + 1 < max_depth else [],
+                        "has_children": has_kids,
+                    }
+                else:
+                    node_obj = {
+                        "name": name,
+                        "path": full,
+                        "files": total_files,
+                        "size": total_size,
+                        "children": [],
+                        "has_children": has_kids,
+                    }
+                items.append((total_files, total_size, node_obj))
+            return items
+
+        top_items = _aggregate_and_build(nodes, 0)
+        top_items.sort(key=lambda x: _nat_key(x[2]["name"]))
+        self._dir_tree_children_map = children_map
+        return {"tree": [x[2] for x in top_items]}
 
     def save_search_history(self, q):
         """记录搜索历史（最近 20 条去重）。"""
@@ -2722,6 +3222,23 @@ class Api:
         except Exception:
             hist = []
         return {"history": hist}
+
+    def delete_search_history(self, q):
+        """删除单条搜索历史。"""
+        import json as _json
+        q = (q or "").strip()
+        try:
+            hist = _json.loads(db.get_setting("search_history", "[]") or "[]")
+        except Exception:
+            hist = []
+        hist = [x for x in hist if x != q]
+        db.set_setting("search_history", _json.dumps(hist))
+        return {"ok": True, "history": hist}
+
+    def clear_search_history(self):
+        """清空全部搜索历史。"""
+        db.set_setting("search_history", "[]")
+        return {"ok": True, "history": []}
 
     # ---------- 保存的智能筛选 ----------
 
@@ -2841,10 +3358,9 @@ class Api:
     # ---------- 功能开关 ----------
 
     def set_auto_kb(self, enabled):
-        """自动知识库索引开关。开启时立即同步 auto 文件夹并首轮索引。"""
+        """自动知识库增量监控开关：仅对用户已手动添加的知识源生效，绝不自动塞入系统目录。"""
         db.set_setting("auto_kb", "1" if enabled else "0")
         if enabled:
-            indexer.sync_auto_folders()
             self.index_all_auto_folders()
         return {"ok": True}
 
@@ -2873,6 +3389,16 @@ class Api:
                 return {"ok": False, "error": f"这个目录用不了：{e}"}
         db.set_setting("ollama_models_dir", path)
         return {"ok": True, "path": path, "restarted": self._restart_ollama()}
+
+    def onnx_models_dir_status(self):
+        """返回统一 ONNX 模型目录、Ollama 模型目录及旧目录遗留模型状态。"""
+        from backend.knowledge import model_paths
+        return model_paths.onnx_models_dir_status()
+
+    def set_onnx_models_dir(self, path="", migrate=True):
+        """设置统一 ONNX 模型目录（空串 = 自动跟随 Ollama 模型目录），可选无损搬迁已有模型。"""
+        from backend.knowledge import model_paths
+        return model_paths.set_onnx_models_dir(path, migrate=bool(migrate))
 
     def shutdown_ollama(self):
         """退出收尾：只回收「应用自己拉起」的 serve，用户手动开的 Ollama 不动。
@@ -2911,12 +3437,13 @@ class Api:
 
     def img_semantic_status(self):
         from backend.knowledge import winocr as _winocr
+        ready = imgsearch.vl_ready()
         return {"enabled": self._img_semantic_enabled(),
                 "vl_model": imgsearch.vl_model(),
-                "model_ready": imgsearch.vl_ready(),
+                "model_ready": ready,
                 "winocr_ready": _winocr.available(),
                 "described": db.img_index_stats(),
-                "pending": len(imgsearch.pending_images(limit=100000))}
+                "pending": len(imgsearch.pending_images(limit=100000, include_ocr_only=ready))}
 
     # ---------- 开机自启 ----------
 
@@ -3243,15 +3770,25 @@ class Api:
     _vacuum_running = False
 
     def db_maintenance_info(self):
-        """库大小 / WAL 大小 / 备份份数与总占用（设置页维护卡片）。"""
+        """库大小 / WAL 大小 / 空洞率 / 内存索引状态 / 备份份数与总占用（设置页维护卡片）。"""
         sizes = db.db_file_sizes()
         bk = db.list_backups()
+        frag = db.db_fragmentation()
+        try:
+            from backend.memindex import mem_index as _mem_idx
+            mem_st = _mem_idx.stats()
+        except Exception:
+            mem_st = {"ready": False, "count": 0, "estimated_mb": 0.0}
         return {"db_size": sizes["db"], "wal_size": sizes["wal"],
                 "backups": len(bk),
                 "backups_size": sum(b.get("size", 0) for b in bk),
                 "backup_keep": db.BACKUP_KEEP,
                 "backup_max_total": db.BACKUP_MAX_TOTAL,
-                "vacuum_running": Api._vacuum_running}
+                "vacuum_running": Api._vacuum_running,
+                "waste_ratio": frag["waste_ratio"],
+                "waste_bytes": frag["waste_bytes"],
+                "suggest_vacuum": frag["suggest_vacuum"],
+                "mem_index": mem_st}
 
     def vacuum_db(self):
         """后台 VACUUM 压缩数据库（约需 2 倍库大小空闲磁盘），完成发事件。"""

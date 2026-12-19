@@ -1,0 +1,88 @@
+[workspace]
+resolver = "2"
+members = [
+    "app",
+    "crates/fb-storage",
+    "crates/fb-sidecar",
+    "crates/fb-nlquery",
+    "crates/fb-catalog",
+    "crates/fb-vector",
+    "crates/fb-scheduler",
+    "crates/fb-fsops",
+    "crates/fb-usn-svc",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+rand = "0.8"
+hex = "0.4"
+sha2 = "0.10"
+url = "2"
+percent-encoding = "2"
+flate2 = "1"
+crc32fast = "1"
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rayon = "1"
+pinyin = "0.11"
+notify = "8"
+half = "2"
+usearch = "=2.21.4"
+windows-service = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-build = "2"
+tauri-plugin-global-shortcut = "2"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico", "tiff"] }
+tempfile = "3"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage",
+    "Storage_Streams",
+] }
+fb-storage = { path = "crates/fb-storage" }
+fb-sidecar = { path = "crates/fb-sidecar" }
+fb-nlquery = { path = "crates/fb-nlquery" }
+fb-catalog = { path = "crates/fb-catalog" }
+fb-vector = { path = "crates/fb-vector" }
+fb-scheduler = { path = "crates/fb-scheduler" }
+fb-fsops = { path = "crates/fb-fsops" }
+fb-usn-svc = { path = "crates/fb-usn-svc" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

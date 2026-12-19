@@ -138,21 +138,46 @@ def _apply_rerank(query, picked, rows, k):
     return [(ids[i], scores[i]) for i in order]
 
 
-def _search_images(client, qv, k):
-    """图片语义检索（img_index，描述+OCR 文字），返回 [{type:'image', ...}]。"""
-    hits = db.img_vec_index.search(qv, k=k)
-    if not hits:
-        return []
-    rows = db.img_rows_by_rowids([h[0] for h in hits])
+MIN_IMG_VEC_SCORE = 0.55        # bge-m3 不相关中文图常在 0.40~0.48，低于 0.55 宁缺毋滥
+MIN_IMG_VEC_SCORE_SHORT = 0.58  # 1~2 字极短查询（如「猫」）向量分布更宽，门槛略严
+
+
+def _search_images(client, qv, k, query=""):
+    """图片混合检索：描述/OCR 字面命中优先 + 高置信度向量语义命中，按路径去重。"""
+    q_clean = (query or "").strip()
+    min_sc = MIN_IMG_VEC_SCORE_SHORT if len(q_clean) <= 2 else MIN_IMG_VEC_SCORE
+
     out = []
-    for rid, score in hits:
-        r = rows.get(rid)
-        if r:
-            text = r["descr"] + (f"｜图中文字：{r['ocr']}" if r.get("ocr") else "")
-            out.append({"type": "image", "file_path": r["path"],
-                        "text": text, "descr": r["descr"],
-                        "ocr": r.get("ocr", ""), "score": round(score, 4)})
-    return out
+    seen = set()
+
+    # 1. 字面精确命中（描述或 OCR 中直接含关键词，零模型/纯 OCR 图片也能命中）
+    if q_clean:
+        for r in db.img_keyword_search(q_clean, k=k):
+            p = r["path"]
+            if p in seen:
+                continue
+            seen.add(p)
+            text = (r.get("descr") or "") + (f"｜图中文字：{r['ocr']}" if r.get("ocr") else "")
+            out.append({"type": "image", "file_path": p,
+                        "text": text, "descr": r.get("descr") or "",
+                        "ocr": r.get("ocr") or "", "score": 1.0})
+
+    # 2. 高置信度向量语义命中（过滤低分伪相关噪音）
+    hits = db.img_vec_index.search(qv, k=k)
+    if hits:
+        hits = [(rid, sc) for rid, sc in hits if sc >= min_sc]
+        if hits:
+            rows = db.img_rows_by_rowids([h[0] for h in hits])
+            for rid, score in hits:
+                r = rows.get(rid)
+                if not r or r["path"] in seen:
+                    continue
+                seen.add(r["path"])
+                text = (r.get("descr") or "") + (f"｜图中文字：{r['ocr']}" if r.get("ocr") else "")
+                out.append({"type": "image", "file_path": r["path"],
+                            "text": text, "descr": r.get("descr") or "",
+                            "ocr": r.get("ocr") or "", "score": round(score, 4)})
+    return out[:k]
 
 
 def search(query, k=8, scope=None):
@@ -179,13 +204,17 @@ def search(query, k=8, scope=None):
     images = []
     if qv is not None:
         try:
-            images = _search_images(llm.get_embed_client(), qv, k=4)
+            images = _search_images(llm.get_embed_client(), qv, k=4, query=query)
         except Exception:
             images = []
     else:
-        images = [{"type": "image", "file_path": r["path"], "text": r["descr"],
-                   "descr": r["descr"], "ocr": r.get("ocr", ""), "score": 0}
-                  for r in db.img_keyword_search(query, k=4)]
+        for r in db.img_keyword_search(query, k=4):
+            d_txt = r.get("descr") or ""
+            o_txt = r.get("ocr") or ""
+            text = (f"{d_txt}｜图中文字：{o_txt}" if (d_txt and o_txt)
+                    else (f"图中文字：{o_txt}" if o_txt else d_txt))
+            images.append({"type": "image", "file_path": r["path"], "text": text,
+                           "descr": d_txt, "ocr": o_txt, "score": 0})
     return {"mode": mode, "results": results, "images": images,
             "reranked": reranked}
 

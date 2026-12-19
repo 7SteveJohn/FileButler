@@ -36,12 +36,62 @@ jobs:
           pip install -r requirements.txt
 
       - name: Byte-compile
-        run: python -m compileall -q backend main.py tests
+        run: python -m compileall -q backend worker main.py tests
 
       # 统一测试入口（自动发现全部离线可跑的 test_*.py 套件，为每套分配独立 APPDATA 沙盒；
       # 仅需真实 Ollama 模型的 E2E 套件在 run_all.py 内跳过，永不发生 CI 清单漏加漂移）
       - name: Run test suites
         run: python tests/run_all.py
+
+  rust-test:
+    name: Windows / Rust Workspace
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install Python deps for Rust-Python Sidecar E2E
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Setup Node & build frontend dist for Tauri embed
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Rust clippy (-D warnings)
+        working-directory: src-tauri
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust workspace tests
+        working-directory: src-tauri
+        run: |
+          $py = (Get-Command python).Source
+          $env:FB_PYTHON_EXE = $py
+          cargo test --workspace
 
   frontend-build:
     name: Frontend / Vite Build

@@ -39,9 +39,18 @@ Search, preview, organizing and deduplication **do not depend on AI** — they k
 | You deleted duplicate files and regretted it | Duplicates are **never deleted** — they are moved to a quarantine folder and can be restored |
 | Another AI app means another account and another subscription | Local open models by default, zero cost; switch to LM Studio or a cloud API whenever you want |
 
+## What's New in v2.0.0
+
+- **Native Tauri v2 + Rust engine**: the desktop shell, cataloging, in-memory index, natural-language query parser, vector search, file operations and task scheduler now run natively in Rust. AI and document parsing run in a slim, lazy-started worker process that automatically recycles when idle.
+- **Four-database isolated storage & lossless auto-upgrade**: the single v1.x database is split into `user.db`, `catalog.db`, `content.db` and `knowledge.db` to eliminate write-lock contention and shrink disk usage. On first launch, v1.x databases are detected and migrated automatically in the background without modifying the original file.
+- **Optional NTFS fast-index service**: both the installer wizard and first-run onboarding let you choose between **Detailed Index** and **NTFS Fast Index**, with one-click UAC start/stop control for the read-only `FileButlerUsnSvc` service in Settings.
+- **Natural-language file search (zero-model)**: parses dates, sizes, file types and conversational phrasing locally in milliseconds and pushes filters across filename, body text, knowledge base and image results. Live filter chips appear under the search bar, with optional AI-assisted parsing for complex queries.
+- **Local multimodal & knowledge-base upgrades**: automatic Ollama detection and startup, hybrid LM Studio / OpenAI-compatible cloud setup, built-in lightweight image search (Chinese-CLIP ONNX), unified ONNX model directory management with lossless migration, and automatic filtering of system/hidden noise entries.
+- **Refreshed desktop UI**: Bento-style Dashboard with a segmented storage bar, three refined themes (Morning Paper / Slate Mist / Obsidian Dark), a plain-language 5-section Settings page with a Task Center drawer, 4-scenario organizing, tightened copy, and cleaner Windows native font pairing.
+
 ## Quick start
 
-1. Grab `FileButler-Setup-1.5.5.exe` from [Releases](https://github.com/7SteveJohn/FileButler/releases/latest) (~61 MB) and run it — **no administrator rights needed**, it installs into your user profile
+1. Grab `FileButler-Setup-2.0.0.exe` from [Releases](https://github.com/7SteveJohn/FileButler/releases/latest) (~62.8 MB) and run it — **no administrator rights needed**, it installs into your user profile (the wizard lets you pick a data drive, choose Detailed vs. NTFS Fast indexing, and optionally install the `FileButlerUsnSvc` service)
 2. On first launch it scans your user folders — Desktop / Documents / Downloads / Pictures / Videos / Music — and you can search within seconds
 3. Want Q&A and semantic search? Install [Ollama](https://ollama.com); the settings page recommends models for your GPU and downloads them in one click (`qwen3` family plus the `bge-m3` embedding model)
 4. Already running LM Studio or a cloud API? Switch the backend in Settings — Ollama is optional
@@ -68,8 +77,8 @@ Search, preview, organizing and deduplication **do not depend on AI** — they k
 - **Automatic cataloging (read-only)**: scans your user folders — Desktop / Documents / Downloads / Pictures / Videos / Music — on startup, watches for changes in the background, new files become searchable within seconds
 - **Search syntax**: `ext:pdf`, `size:>100mb`, `dm:week`, `path:Desktop`, `path:"D:\Project Files"`, `cat:图片`, freely combined with keywords — `path:` matches the real on-disk path (wrap paths containing spaces in quotes; Windows user folders are literally named `Desktop`, and unlike `dm:`/`cat:` it takes no translated values). Long tokens go through an FTS5 full-text index, with pinyin and pinyin-initials matching for Chinese filenames (`baogao`, `bg` → 报告), sortable by relevance. Date keywords accept English (`today` / `week` / `month` / `year`) or Chinese (`本周` / `本月`); `cat:` values are the backend's fixed Chinese labels (`图片`, `文档`, …) in either UI language — the category tags shown in the list are display-only translations
 - **Real capture dates for photos**: date filters prefer EXIF capture time, so copying or reorganizing files never scrambles a photo timeline; files without EXIF fall back to modified time. iPhone HEIC works too — thumbnails, full-size preview, capture date and similar-image detection
-- **Natural-language search**: "that quote from last month" resolves through a local vector index (requires Ollama)
-- **Semantic image search + OCR**: a vision model (qwen2.5vl) captions images and transcribes the text inside them — search "sunset" for photos, search an invoice number for a screenshot. Without a vision model it degrades to the built-in Windows OCR (off by default; enable it in Settings)
+- **Natural-language search (zero-model + optional vector/AI)**: queries like "last week's PDF budget proposal", "invoice from yesterday", or "videos over 100MB" are parsed locally in milliseconds and pushed across filename, body text, knowledge base and image results, with editable condition chips and optional AI-assisted query breakdown
+- **Semantic image search + OCR**: supports built-in lightweight image search (Chinese-CLIP ONNX with hubness debiasing and small-icon noise filtering) or a vision model (qwen2.5vl) for captions and text transcription; without a vision model it degrades to built-in Windows OCR (off by default; enable it in Settings). Built-in ONNX models follow the Ollama model directory by default and support custom locations with lossless migration
 - **Built-in preview**: plain text and source code inline, rendered Markdown, Office documents (`docx`/`xlsx`/`pptx`), read-only archive contents (`zip`/`tar.*`), in-window PDFs, full-size images (including HEIC/TIFF), and audio/video playback with HTTP Range seeking; `Ctrl+F` focuses search, double-click opens the file; opening a content-search or Q&A citation jumps straight to the matching PDF page and highlights the term in text files
 - **Filters you don't have to rebuild**: save the current filter set and reopen it later; star, tag and annotate files you return to
 - **Batch operations**: multi-select to move / copy / rename (numbering, `{date}_{parent}_{seq:03}` templates, find & replace, or AI suggestions) / delete (to Recycle Bin) / copy path
@@ -86,7 +95,7 @@ Search, preview, organizing and deduplication **do not depend on AI** — they k
 
 ### 🗂️ Organizing and cleaning — you see the plan first
 
-- **Smart organizing**: triggered manually; rules plus a local LLM classify files in bulk (with per-file category overrides right in the scan table) → a plan is generated → you review and tick each item → moves are executed → **the whole batch can be undone** (and redone). Plans can be saved as templates
+- **Smart organizing (4 clear scenarios)**: rules plus a local LLM classify files in bulk (with per-file category overrides right in the scan table) → a plan is generated → you review and tick each item → moves are executed → **the whole batch can be undone** (and redone). Plans can be saved as templates
 - **Duplicate & similar-photo cleanup + Quarantine manager**: three-level hashing finds exact duplicates and 64-bit perceptual hashing (`dHash`) catches resized / re-compressed / burst photos → keep-rules or **side-by-side compare** pick the survivor → the rest move to a quarantine folder (not deleted, undoable). The **Quarantine** tab shows space used per batch and sends verified batches to the Windows Recycle Bin in one click
 - **Extra health checks**: find large files, detect sync/numbered conflict copies, and clean empty folders
 - **Never a silent move**: every operation is logged (time / source path / destination path) and undoable per batch
@@ -100,7 +109,7 @@ Search, preview, organizing and deduplication **do not depend on AI** — they k
 - **Dark mode**: follow the system or set it manually
 - **Low-impact background indexing**: Low / Balanced / Fast performance profiles (staggered batching, ≤1024px pre-scaling for vision models, short keep-alive & auto-unload after batch, optional idle-only scheduling, and one-click stop for image backfill)
 - **Smart storage protection & slimming**: recommends a non-system drive on first launch; 10 GB warning / 3 GB auto-pause watermark protection; `float16` on-disk vector storage (with `float32` in-memory BLAS search), `.db.gz` compressed backups, and configurable LRU thumbnail cache
-- **Layered settings & smoother updates**: collapsible Advanced Settings section; silent in-app upgrades auto-relaunch the new version, with automatic mirror fallback and strict SHA-256 verification
+- **5-section Settings & Task Center drawer**: plain-language General / AI Models / Smart Search / Storage & Backup / Advanced sections with background jobs gathered in a Task Center drawer; silent in-app upgrades auto-relaunch the new version, with automatic mirror fallback and strict SHA-256 verification
 - **Relocatable data directory**: move the database and caches anywhere through a pointer file with integrity checks
 - **Database backups**: automatic daily backup on exit, five kept; manual backup / restore / vacuum from Settings
 - **Config import and export**: move your settings to another machine without reconfiguring
@@ -109,8 +118,9 @@ Search, preview, organizing and deduplication **do not depend on AI** — they k
 
 ### 🔒 Privacy
 
-- All data lives in a local SQLite database; nothing is sent anywhere by default
-- Cloud APIs are **opt-in**: only if you enter an endpoint is your question text sent to the provider you chose. Keys stay in the local database, are masked in the UI, and can be validated with "Test connection" before saving
+- All data lives in four isolated local SQLite databases (`user.db` / `catalog.db` / `content.db` / `knowledge.db`); nothing is sent anywhere by default
+- The optional `FileButlerUsnSvc` helper is strictly read-only over NTFS MFT/USN metadata and never modifies your files
+- Cloud APIs are **opt-in**: only if you enter an endpoint is your question text sent to the provider you chose. Keys are encrypted locally with Windows DPAPI, masked in the UI, and validated with "Test connection" before saving
 - You can split the two: chat through a cloud model while embeddings stay local with `bge-m3` — configured independently
 
 ## The app at a glance
@@ -189,27 +199,27 @@ Pull them manually if you prefer: `ollama pull qwen3:8b` / `ollama pull bge-m3`
 <details>
 <summary>Stack, structure and design notes</summary>
 
-UI in Vue 3 + Naive UI, shell in pywebview (Chromium), backend in Python 3.10+.
-Storage is SQLite: an FTS5 full-text index, a document-chunk vector index and an image-caption index.
-Retrieval fuses vectors and FTS with reciprocal rank fusion (RRF).
-Live watching uses watchdog with debouncing. The preview server binds to `127.0.0.1` only and validates every path against a whitelist.
-Packaging is PyInstaller (onedir) plus an Inno Setup installer.
+Desktop shell and core engines are built with **Tauri v2 + Rust**; the UI is Vue 3 + Naive UI (Vite single-file bundle). AI inference and document parsing run in a slim, lazy-started Python sidecar (`fb-ai-worker`) communicating over a Windows Named Pipe (JSON-RPC 2.0) and recycling automatically when idle.
+Storage is split into four isolated single-writer SQLite databases: `user.db` (settings & state), `catalog.db` (file catalog + in-memory index snapshot), `content.db` (body-text FTS5) and `knowledge.db` (knowledge base & vectors). Vector search uses USearch, fused with FTS via reciprocal rank fusion (RRF).
+An optional read-only `FileButlerUsnSvc` service provides NTFS MFT / USN Journal fast indexing. Packaging uses `scripts/build_v2_portable.py` plus Inno Setup.
 
 ```
-main.py               entry point (tray resident; --dev attaches to the Vite dev server)
-backend/
-  api.py              pywebview JS bridge + composition root
-  ollama_client.py    Ollama client (batched embed / model download and delete / image understanding)
-  db.py               SQLite + vector search (document chunks and image captions)
-  fileindex.py        master file index (auto cataloging + filename search)
-  watcher.py          watchdog live watching (debounce + auto KB and image queues)
-  hotkey.py           native Win32 global hotkey listener (RegisterHotKey, zero hook overhead)
-  office_preview.py   built-in HTML preview for Office documents and zip/tar archives
-  thumbserver.py      thumbnail/preview server (127.0.0.1 only, whitelist validated, HTTP Range)
-  core/               scanning / rules / batch classification / plans / undoable execution / dedupe
-  knowledge/          parsing / chunking / indexing / RAG / image semantics
-frontend/             Vue 3 + Naive UI (Vite build, embedded as a single file)
-tests/                automated test suites
+src-tauri/
+  app/                Tauri v2 desktop shell, tray, hotkey, DWM and command router
+  crates/
+    fb-storage/       four-DB isolated storage & single-writer repositories
+    fb-catalog/       file cataloging, live watcher & in-memory snapshot index
+    fb-nlquery/       zero-model natural-language query parser
+    fb-vector/        USearch vector index & hubness debiasing
+    fb-fsops/         native file ops, organize execute/undo & dedupe
+    fb-scheduler/     low-impact background task scheduler
+    fb-sidecar/       Named Pipe sidecar lifecycle manager
+    fb-usn-svc/       optional read-only NTFS MFT/USN fast-index service
+worker/               lazy-started slim AI & document parsing worker
+backend/              shared parsing, knowledge base, model adapters & RAG
+frontend/             Vue 3 + Naive UI (Vite single-file bundle)
+contracts/            four-DB schema & RPC contract definitions
+tests/                Python & contract automated test suites
 ```
 
 **Design constraints worth knowing:**
@@ -247,18 +257,16 @@ cd frontend && npm run dev
 ### Packaging
 
 ```bash
-cd frontend && npm run build && cd ..
-.venv\Scripts\python -m PyInstaller --noconfirm FileButler.spec
-.venv\Scripts\python scripts\release.py --version 1.4.5 --build
+.venv\Scripts\python scripts\build_v2_portable.py
+"%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" FileButler.iss
 ```
 
 ### Tests
 
 ```bash
 .venv\Scripts\python tests\run_all.py           # run all offline test suites in isolated sandboxes
-.venv\Scripts\python tests\test_core.py         # organizing engine (no Ollama needed)
-.venv\Scripts\python tests\test_fileindex.py    # auto scan/watch/thumbnails (no Ollama needed)
-.venv\Scripts\python tests\test_maint_v145.py   # hotkey/rules/archive & audio preview/quarantine/i18n parity
+cd src-tauri && cargo clippy --workspace --all-targets -- -D warnings
+cd src-tauri && cargo test --workspace          # Rust workspace tests & contract regression
 .venv\Scripts\python tests\test_ai_classify.py  # AI classification, end to end (needs Ollama)
 .venv\Scripts\python tests\test_rag.py          # knowledge base, end to end (needs Ollama + bge-m3)
 ```
@@ -269,7 +277,7 @@ cd frontend && npm run build && cd ..
 
 FileButler stands on the shoulders of open source — special thanks to Xiaomi's **[Xiaomi-OCR-0](https://github.com/xiaomi-research/Xiaomi-OCR-0)**, an open 0.8B document-parsing model that powers the scanned-document OCR.
 
-Also thanks to [Qwen3](https://github.com/QwenLM/Qwen3) (chat), [bge-m3](https://huggingface.co/BAAI/bge-m3) (embeddings), [pywebview](https://pywebview.flow.dev/), [PyMuPDF](https://pymupdf.readthedocs.io/), [pypinyin](https://github.com/mozillazg/python-pinyin) and [Naive UI](https://www.naiveui.com/).
+Also thanks to [Tauri](https://tauri.app/), [USearch](https://github.com/unum-cloud/usearch), [Qwen3](https://github.com/QwenLM/Qwen3) (chat), [bge-m3](https://huggingface.co/BAAI/bge-m3) (embeddings), [Chinese-CLIP](https://github.com/OFA-Sys/Chinese-CLIP) (lightweight local image search), [PyMuPDF](https://pymupdf.readthedocs.io/), [pypinyin](https://github.com/mozillazg/python-pinyin) and [Naive UI](https://www.naiveui.com/).
 
 ## License
 

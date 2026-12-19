@@ -1,0 +1,21 @@
+[package]
+name = "fb-usn-svc"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "FileButlerUsnSvc"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-service.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

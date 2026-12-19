@@ -1,9 +1,20 @@
 """知识库端到端测试：解析→切块→索引→语义搜索→RAG 问答（需 Ollama + bge-m3）。"""
+import atexit
 import os
 import shutil
 import sys
 import tempfile
 import time
+
+# 独立运行时强制沙盒隔离，防止单独执行误触本机真实数据库
+if not os.environ.get("FB_TEST_SANDBOX"):
+    _SANDBOX_APPDATA = tempfile.mkdtemp(prefix="fb_test_rag_")
+    os.environ["APPDATA"] = _SANDBOX_APPDATA
+    os.environ["FB_TEST_SANDBOX"] = _SANDBOX_APPDATA
+    atexit.register(lambda: (
+        getattr(sys.modules.get("backend.db"), "close_all_conns", lambda: None)(),
+        shutil.rmtree(_SANDBOX_APPDATA, ignore_errors=True),
+    ))
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

@@ -138,8 +138,8 @@ function renderFolderActions(r, idx) {
 
 const folderColumns = computed(() => [
   {
-    title: t('kb.colPath'), key: 'path', ellipsis: { tooltip: true },
-    render: (r) => h('span', null, [
+    title: t('kb.colPath'), key: 'path', ellipsis: true,
+    render: (r) => h('span', { title: r.path }, [
       r.source === 'auto' ? h(NTag, { size: 'tiny', type: 'info', bordered: false, style: 'margin-right:6px' }, { default: () => t('kb.auto') }) : null,
       r.path,
     ]),

@@ -13,6 +13,7 @@ from backend import db
 from backend.core import rules as rules_mod
 from backend.core import scanner
 from backend.core.scanner import is_temp_file
+from backend.memindex import mem_index
 
 SCHEMA_EXTRA = """
 CREATE TABLE IF NOT EXISTS watch_roots (
@@ -33,11 +34,22 @@ CREATE TABLE IF NOT EXISTS file_index (
     mtime REAL,
     pinyin TEXT,
     pinyin_ini TEXT,
-    photo_time REAL
+    photo_time REAL,
+    parent_name TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_fi_root ON file_index(root_id);
 CREATE INDEX IF NOT EXISTS idx_fi_category ON file_index(category);
 """
+
+
+def _parent_name(path):
+    """提取路径末级目录名（不含盘根），用于瘦身 FTS 与内存索引匹配。"""
+    if not path:
+        return ""
+    d = os.path.dirname(path).rstrip("\\/")
+    if not d or d.endswith(":"):
+        return ""
+    return os.path.basename(d)
 
 IMAGE_EXTS = {"jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "heif", "tif", "tiff", "ico", "svg"}
 
@@ -401,19 +413,40 @@ def remove_root(root_id, delete_index=True):
 
 
 def cleanup_orphan_kb_folders():
-    """清理孤儿 KB 引用：kb_folders 里 source='auto' 且 path 不在 watch_roots 的。
-    启动时 / 每次 rescan 后调一次（防止手动 SQL 删除 watch_roots 漏掉 KB 同步）。"""
+    """清理孤儿自动知识库目录：kb_folders 里 source='auto' 且不在当前 AI 索引范围
+    （或属于整盘根路径）的条目，同时级联清理其 kb_files 与 chunks。
+    启动时 / 每次 rescan 后调用，与 indexer.sync_auto_folders() 规则严格一致。"""
+    from backend import ai_scope
+    valid = {
+        os.path.normcase(os.path.abspath(p))
+        for p in ai_scope.get_scope_dirs()
+        if not ai_scope.is_drive_root(p)
+    }
     conn = db.get_conn()
+    removed = 0
     try:
-        n = conn.execute("""
-            DELETE FROM kb_folders
-            WHERE source='auto'
-              AND path NOT IN (SELECT path FROM watch_roots)
-        """).rowcount
-        conn.commit()
-        return n
+        rows = conn.execute(
+            "SELECT id, path FROM kb_folders WHERE source='auto'"
+        ).fetchall()
+        orphan_ids = [
+            r["id"] for r in rows
+            if os.path.normcase(os.path.abspath(r["path"])) not in valid
+        ]
+        if orphan_ids:
+            marks = ",".join("?" * len(orphan_ids))
+            conn.execute(
+                f"DELETE FROM chunks WHERE file_id IN (SELECT id FROM kb_files WHERE folder_id IN ({marks}))",
+                orphan_ids,
+            )
+            conn.execute(f"DELETE FROM kb_files WHERE folder_id IN ({marks})", orphan_ids)
+            conn.execute(f"DELETE FROM kb_folders WHERE id IN ({marks})", orphan_ids)
+            conn.commit()
+            removed = len(orphan_ids)
     finally:
         conn.close()
+    if removed:
+        db.vec_index.invalidate()
+    return removed
 
 
 def enabled_root_paths():
@@ -515,20 +548,23 @@ def upsert_file(path):
     # 拿不到（无 EXIF/pypinyin 缺失）写空标记，不阻塞入库
     full, ini = _pinyin_pair(fi["name"])
     pt = _photo_time_of(path) if ext in IMAGE_EXTS else 0
+    pname = _parent_name(path)
     conn = db.get_conn()
     try:
         conn.execute(
             "INSERT INTO file_index(root_id,path,name,ext,category,size,mtime,"
-            "pinyin,pinyin_ini,photo_time) VALUES(?,?,?,?,?,?,?,?,?,?) "
+            "pinyin,pinyin_ini,photo_time,parent_name) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(path) DO UPDATE SET root_id=excluded.root_id, name=excluded.name, "
             "ext=excluded.ext, category=excluded.category, size=excluded.size, "
             "mtime=excluded.mtime, pinyin=excluded.pinyin, pinyin_ini=excluded.pinyin_ini, "
-            "photo_time=excluded.photo_time",
+            "photo_time=excluded.photo_time, parent_name=excluded.parent_name",
             (rid, path, fi["name"], ext, cat, fi["size"], fi["mtime"],
-             full or "", ini or "", pt or 0))
+             full or "", ini or "", pt or 0, pname))
         conn.commit()
     finally:
         conn.close()
+    mem_index.upsert_one(path, fi["name"], ext, cat, fi["size"], fi["mtime"],
+                         full or "", ini or "", pt or 0)
     return cat
 
 
@@ -538,6 +574,7 @@ def upsert_files_batch(items):
         return 0
     env = _get_env()
     rows = []
+    mem_rows = []
     for fi in items:
         p = os.path.abspath(fi["path"])
         if is_temp_file(p) or _under_skip_dir(p):
@@ -548,33 +585,39 @@ def upsert_files_batch(items):
         rid = _root_id_of(p, env["roots"])
         full, ini = _pinyin_pair(name)
         pt = _photo_time_of(p) if ext in IMAGE_EXTS else 0
-        rows.append((rid, p, name, ext, cat, int(fi.get("size") or 0),
-                     float(fi.get("mtime") or 0.0), full or "", ini or "", pt or 0))
+        pname = _parent_name(p)
+        sz = int(fi.get("size") or 0)
+        mt = float(fi.get("mtime") or 0.0)
+        rows.append((rid, p, name, ext, cat, sz, mt, full or "", ini or "", pt or 0, pname))
+        mem_rows.append((p, name, ext, cat, sz, mt, full or "", ini or "", pt or 0))
     if not rows:
         return 0
     conn = db.get_conn()
     try:
         conn.executemany(
             "INSERT INTO file_index(root_id,path,name,ext,category,size,mtime,"
-            "pinyin,pinyin_ini,photo_time) VALUES(?,?,?,?,?,?,?,?,?,?) "
+            "pinyin,pinyin_ini,photo_time,parent_name) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(path) DO UPDATE SET root_id=excluded.root_id, name=excluded.name, "
             "ext=excluded.ext, category=excluded.category, size=excluded.size, "
             "mtime=excluded.mtime, pinyin=excluded.pinyin, pinyin_ini=excluded.pinyin_ini, "
-            "photo_time=excluded.photo_time",
+            "photo_time=excluded.photo_time, parent_name=excluded.parent_name",
             rows)
         conn.commit()
     finally:
         conn.close()
+    mem_index.upsert_batch(mem_rows)
     return len(rows)
 
 
 def remove_file(path):
+    ap = os.path.abspath(path)
     conn = db.get_conn()
     try:
-        conn.execute("DELETE FROM file_index WHERE path=?", (os.path.abspath(path),))
+        conn.execute("DELETE FROM file_index WHERE path=?", (ap,))
         conn.commit()
     finally:
         conn.close()
+    mem_index.remove_path(ap)
 
 
 def like_dir_prefix(dir_path):
@@ -595,6 +638,7 @@ def remove_under(dir_path):
         conn.commit()
     finally:
         conn.close()
+    mem_index.remove_under(dir_path)
 
 
 class ScanCancelled(Exception):
@@ -682,7 +726,7 @@ def full_scan(progress_cb=None, stop_event=None):
                 full, ini = _pinyin_pair(fi["name"])
                 batch.append((_root_id_of(fi["path"], root_map), fi["path"],
                               fi["name"], fi["ext"], cat, fi["size"], fi["mtime"],
-                              full, ini))
+                              full, ini, _parent_name(fi["path"])))
                 stats["added" if old is None else "updated"] += 1
                 if len(batch) >= 2000:
                     if progress_cb:
@@ -693,11 +737,14 @@ def full_scan(progress_cb=None, stop_event=None):
                     seen_del.clear()
 
     pending_check = []
+    last_cb_ts = 0.0
     for r in roots:
         if _cancelled():
             raise ScanCancelled()
+        root_lbl = f"扫描 {r['label'] or r['path']}"
         if progress_cb:
-            progress_cb("scan", 0, 0, f"扫描 {r['label'] or r['path']}")
+            progress_cb("scan", stats["total"], max(n_estimate, stats["total"]), root_lbl)
+            last_cb_ts = time.time()
         for fi in scanner.iter_scan_folder(r["path"], max_files=1_000_000):
             if _cancelled():
                 _process_chunk(pending_check)
@@ -711,6 +758,12 @@ def full_scan(progress_cb=None, stop_event=None):
             if len(pending_check) >= 500:
                 _process_chunk(pending_check)
                 pending_check.clear()
+                if progress_cb:
+                    now_ts = time.time()
+                    if now_ts - last_cb_ts >= 0.35:
+                        progress_cb("scan", stats["total"], max(n_estimate, stats["total"]),
+                                    f"{root_lbl} · {fi['name']}")
+                        last_cb_ts = now_ts
     _process_chunk(pending_check)
     pending_check.clear()
 
@@ -748,6 +801,7 @@ def full_scan(progress_cb=None, stop_event=None):
             conn.commit()
             for r in rows:
                 db.sync_path_removed(r["path"])
+                mem_index.remove_path(r["path"])
             dead += len(rows)
             if progress_cb:
                 progress_cb("clean", dead, dead_total, "")
@@ -778,14 +832,20 @@ def _write_batch(batch):
     try:
         conn.executemany(
             "INSERT INTO file_index(root_id,path,name,ext,category,size,mtime,"
-            "pinyin,pinyin_ini) VALUES(?,?,?,?,?,?,?,?,?) "
+            "pinyin,pinyin_ini,parent_name) VALUES(?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(path) DO UPDATE SET root_id=excluded.root_id, name=excluded.name, "
             "ext=excluded.ext, category=excluded.category, size=excluded.size, "
-            "mtime=excluded.mtime, pinyin=excluded.pinyin, pinyin_ini=excluded.pinyin_ini",
+            "mtime=excluded.mtime, pinyin=excluded.pinyin, pinyin_ini=excluded.pinyin_ini, "
+            "parent_name=excluded.parent_name",
             batch)
         conn.commit()
     finally:
         conn.close()
+    if mem_index.is_ready():
+        mem_index.upsert_batch([
+            (r[1], r[2], r[3], r[4], r[5], r[6], r[7] or "", r[8] or "", 0.0)
+            for r in batch
+        ])
 
 
 # ---------- 搜索与浏览 ----------
@@ -794,48 +854,12 @@ import re as _re
 import time as _time
 
 
-def parse_query(query):
-    """解析搜索语法：ext:pdf,docx | size:>100mb | dm:week | path:Desktop | path:"D:\\my dir" | cat:图片
-    返回 (纯文本关键词, {exts, min_size, max_size, days, path_sub, category})。"""
-    filters = {"exts": None, "min_size": None, "max_size": None,
-               "days": None, "path_sub": None, "category": None}
-    if not query:
-        return "", filters
-    rest = query
-    for m_tok in _re.finditer(r'(\w+):(?:"([^"]+)"|([^\s]+))', query):
-        full_tok = m_tok.group(0)
-        key = m_tok.group(1)
-        val = m_tok.group(2) if m_tok.group(2) is not None else m_tok.group(3)
-        k = key.lower()
-        if k == "ext":
-            filters["exts"] = [e.lower().lstrip(".") for e in val.split(",") if e]
-            rest = rest.replace(full_tok, "", 1)
-        elif k == "size":
-            m = _re.match(r'^([<>>=]+)\s*([\d.]+)\s*([kmgt]?b?)$', val.lower())
-            if m:
-                op, num, unit = m.groups()
-                mult = {"": 1, "b": 1, "k": 1 << 10, "kb": 1 << 10,
-                        "m": 1 << 20, "mb": 1 << 20, "g": 1 << 30, "gb": 1 << 30,
-                        "t": 1 << 40, "tb": 1 << 40}.get(unit, 1)
-                size = int(float(num) * mult)
-                if "<" in op:
-                    filters["max_size"] = size
-                else:
-                    filters["min_size"] = size
-                rest = rest.replace(full_tok, "", 1)
-        elif k == "dm":
-            days = {"today": 1, "今天": 1, "yesterday": 2, "昨天": 2,
-                    "week": 7, "本周": 7, "month": 30, "本月": 30, "year": 365}.get(val.lower())
-            if days:
-                filters["days"] = days
-                rest = rest.replace(full_tok, "", 1)
-        elif k == "path":
-            filters["path_sub"] = val
-            rest = rest.replace(full_tok, "", 1)
-        elif k in ("cat", "category"):
-            filters["category"] = val
-            rest = rest.replace(full_tok, "", 1)
-    return rest.strip(), filters
+def parse_query(query, disabled_chips=None):
+    """解析搜索词（兼容 ext:/size:/dm:/path:/cat: 极客语法 + 中文大白话自然语言）。
+    返回 (纯文本关键词, {exts, min_size, max_size, mtime_from, mtime_to, days, path_sub, category})。"""
+    from backend import nlquery
+    parsed = nlquery.parse_natural_query(query, disabled_chips=disabled_chips)
+    return parsed["text"], parsed["filters"]
 
 
 _fts_ok_memo = False
@@ -870,50 +894,84 @@ _MT_FILTER = ("CASE WHEN file_index.photo_time>0 THEN file_index.photo_time "
               "ELSE file_index.mtime END")
 
 
+def _tag_paths_for_ids(tag_ids):
+    """查询命中任一 tag_id 的文件路径集合（供内存索引极速过滤）。"""
+    if not tag_ids:
+        return None
+    marks = ",".join("?" * len(tag_ids))
+    conn = db.get_conn()
+    try:
+        rows = conn.execute(
+            f"SELECT DISTINCT path FROM file_tags WHERE tag_id IN ({marks})",
+            list(tag_ids),
+        ).fetchall()
+        return [r["path"] for r in rows]
+    finally:
+        conn.close()
+
+
 def search(query=None, category=None, ext=None, min_size=None, is_image=None,
            limit=300, offset=0, sort_by="mtime", sort_order="desc", tag_ids=None,
-           mtime_from=None, mtime_to=None):
-    """文件搜索：支持语法过滤；长关键词走 FTS5，短关键词退回 LIKE。
-    sort_by: mtime/name/size/ext/relevance——relevance 只在文本真正走了 FTS
-    MATCH 时按 file_fts.rank（bm25）排，LIKE 降级时无分数可比照旧回退 mtime；
-    sort_order: asc/desc（对 relevance 无效，bm25 固定最相关在前）。
+           mtime_from=None, mtime_to=None, disabled_chips=None):
+    """文件搜索：支持极客语法与自然语言大白话；内存索引就绪时优先走毫秒级内存引擎，
+    未就绪时自动回退 SQLite（长关键词走 FTS5，短关键词退回 LIKE）。
+    sort_by: mtime/name/size/ext/relevance。
     tag_ids: 命中任一标签即返回。
-    mtime_from/mtime_to: 修改时间区间（epoch 秒，左闭右开，供时间线视图用）。
-    纯文本 FTS 搜索的计数封顶为 _FTS_COUNT_CAP，此时 total_capped=True。"""
-    text, f = parse_query(query)
+    mtime_from/mtime_to: 修改/拍摄时间区间（epoch 秒，左闭右开）。"""
+    from backend import nlquery
+    parsed = nlquery.parse_natural_query(query, disabled_chips=disabled_chips)
+    text = parsed["text"]
+    f = parsed["filters"]
+    chips = parsed["chips"]
+
+    eff_mt_from = mtime_from if mtime_from is not None else f.get("mtime_from")
+    eff_mt_to = mtime_to if mtime_to is not None else f.get("mtime_to")
+    if f.get("days") and eff_mt_from is None:
+        eff_mt_from = _time.time() - f["days"] * 86400
+    eff_exts = f["exts"] if f["exts"] else ([ext.lower()] if ext else None)
+    eff_min_size = f["min_size"]
+    if min_size is not None:
+        eff_min_size = max(eff_min_size, min_size) if eff_min_size is not None else min_size
+    eff_max_size = f["max_size"]
+    eff_cat = f["category"] or category
+
+    # 极速通道：轻量常驻内存文件名索引就绪时直接走内存检索（1~15ms，零 GPU / 零磁盘 IO）
+    if mem_index.is_ready():
+        tag_paths = _tag_paths_for_ids(tag_ids) if tag_ids else None
+        res = mem_index.search(
+            text=text, exts=eff_exts, min_size=eff_min_size, max_size=eff_max_size,
+            mtime_from=eff_mt_from, mtime_to=eff_mt_to, path_sub=f.get("path_sub"),
+            category=eff_cat, is_image=bool(is_image), tag_paths=tag_paths,
+            limit=limit, offset=offset, sort_by=sort_by, sort_order=sort_order,
+        )
+        if res is not None:
+            res["parsed_chips"] = chips
+            res["parsed_text"] = text
+            return res
+
     conds, params = [], []
-    if mtime_from is not None:
+    if eff_mt_from is not None:
         conds.append(f"{_MT_FILTER}>=?")
-        params.append(float(mtime_from))
-    if mtime_to is not None:
+        params.append(float(eff_mt_from))
+    if eff_mt_to is not None:
         conds.append(f"{_MT_FILTER}<?")
-        params.append(float(mtime_to))
-    if f["exts"]:
-        marks = ",".join("?" * len(f["exts"]))
+        params.append(float(eff_mt_to))
+    if eff_exts:
+        marks = ",".join("?" * len(eff_exts))
         conds.append(f"file_index.ext IN ({marks})")
-        params.extend(f["exts"])
-    elif ext:
-        conds.append("file_index.ext=?")
-        params.append(ext.lower())
-    if f["min_size"]:
+        params.extend(eff_exts)
+    if eff_min_size is not None:
         conds.append("file_index.size>=?")
-        params.append(f["min_size"])
-    if f["max_size"]:
+        params.append(eff_min_size)
+    if eff_max_size is not None:
         conds.append("file_index.size<=?")
-        params.append(f["max_size"])
-    if f["days"]:
-        conds.append(f"{_MT_FILTER}>=?")
-        params.append(_time.time() - f["days"] * 86400)
+        params.append(eff_max_size)
     if f["path_sub"]:
         conds.append("lower(file_index.path) LIKE ?")
         params.append(f"%{f['path_sub'].lower()}%")
-    cat = f["category"] or category
-    if cat:
+    if eff_cat:
         conds.append("file_index.category=?")
-        params.append(cat)
-    if min_size:
-        conds.append("file_index.size>=?")
-        params.append(min_size)
+        params.append(eff_cat)
     if is_image:
         marks = ",".join("?" * len(IMAGE_EXTS))
         conds.append(f"file_index.ext IN ({marks})")
@@ -927,18 +985,12 @@ def search(query=None, category=None, ext=None, min_size=None, is_image=None,
 
     join_fts = ""
     if text:
-        # 准度：多词 = AND 语义（「设置 教程」→ 两个词都出现才命中），
-        # 而不是把整串当连续短语（旧逻辑搜「设置 教程」永远 0 结果）
         toks = [t for t in text.split() if t]
         if len(text) >= 3 and _fts_available() and all(len(t) >= 3 for t in toks):
-            # 全部词 ≥3 字符：FTS 多短语 AND（trigram 子串匹配）。
-            # MATCH 不指定列 = name/path/pinyin/pinyin_ini 全列找——纯字母词
-            # （baogao / xmbg）自然命中拼音列，中文词命中文件名列，混排无需区分
             phrases = ['"' + t.replace('"', '""') + '"' for t in toks]
             join_fts = " JOIN file_fts ON file_fts.rowid = file_index.id AND file_fts MATCH ?"
             fts_params = [" AND ".join(phrases)]
         elif len(text) >= 3 and _fts_available():
-            # 混合：长词走 FTS，短词（trigram 粒度以下）降级为 name/拼音首字母 LIKE
             fts_phrases, like_toks = [], []
             for t in toks:
                 if len(t) >= 3:
@@ -960,7 +1012,6 @@ def search(query=None, category=None, ext=None, min_size=None, is_image=None,
                 params.append(f"%{t}%")
                 params.append(f"%{t}%")
         else:
-            # 整串 <3 字符：LIKE（两字拼音首字母「bg」也能命中「项目报告」）
             conds.append("(lower(name) LIKE ? OR lower(pinyin_ini) LIKE ?)")
             fts_params = []
             params.append(f"%{text.lower()}%")
@@ -970,15 +1021,8 @@ def search(query=None, category=None, ext=None, min_size=None, is_image=None,
 
     where = (" WHERE " + " AND ".join(conds)) if conds else ""
     sql_total = f"SELECT COUNT(*) c FROM file_index{join_fts}{where}"
-    # 排序：仅允许白名单字段防注入
     _sort_cols = {"mtime": "mtime", "name": "name", "size": "size", "ext": "ext"}
     if sort_by == "relevance" and join_fts:
-        # 相关度只在文本真正走了 FTS MATCH 时有意义。file_fts.rank 是 FTS5 内建
-        # bm25() 的分值，SQLite 文档约定更准的匹配分值更小（本机 SQLite 3.50.4
-        # 用同款 JOIN 实测：命中词出现次数更多的行 rank 更小、排最前，回归见
-        # tests/test_rel_sort.py），故固定升序 = 最相关在前；分值列没有字段级
-        # asc/desc 语义，忽略 sort_order。LIKE 降级（短词/无 FTS）没有分数可比，
-        # 与非法值一样照旧回退 mtime。
         col, order = "file_fts.rank", "ASC"
     else:
         col = "file_index." + _sort_cols.get(sort_by, "mtime")
@@ -992,9 +1036,6 @@ def search(query=None, category=None, ext=None, min_size=None, is_image=None,
                 f"ORDER BY {col} {order} LIMIT ? OFFSET ?")
     conn = db.get_conn()
     try:
-        # 先取行再决定要不要计数：首页且没填满一页时，行数就是精确总数。
-        # 两字中文词（「报告」「设置」）不足 3 字符走不了 trigram，只能 LIKE '%…%' 全表扫，
-        # 计数与取行各扫一遍实测 337ms + 333ms；省掉那次计数直接减半。
         rows = conn.execute(sql_rows, fts_params + params + [limit, offset]).fetchall()
         items = [dict(r) for r in rows]
         capped = False
@@ -1006,7 +1047,8 @@ def search(query=None, category=None, ext=None, min_size=None, is_image=None,
             capped = total >= _FTS_COUNT_CAP
         else:
             total = conn.execute(sql_total, fts_params + params).fetchone()["c"]
-        return {"total": total, "items": items, "total_capped": capped}
+        return {"total": total, "items": items, "total_capped": capped,
+                "parsed_chips": chips, "parsed_text": text}
     finally:
         conn.close()
 

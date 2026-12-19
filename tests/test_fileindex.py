@@ -1,10 +1,22 @@
 """文件总索引 + watcher + 缩略图服务测试（不需要 Ollama）。"""
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 import threading
 import time
 import urllib.request
+
+# 独立运行时强制沙盒隔离，防止单独执行误触本机真实数据库
+if not os.environ.get("FB_TEST_SANDBOX"):
+    _SANDBOX = tempfile.mkdtemp(prefix="fb_test_fileindex_")
+    os.environ["APPDATA"] = _SANDBOX
+    os.environ["FB_TEST_SANDBOX"] = _SANDBOX
+    atexit.register(lambda: (
+        getattr(sys.modules.get("backend.db"), "close_all_conns", lambda: None)(),
+        shutil.rmtree(_SANDBOX, ignore_errors=True),
+    ))
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

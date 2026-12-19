@@ -10,6 +10,7 @@ const show = ref(false)
 const query = ref('')
 const active = ref(0)
 const files = ref([])
+const parsedChips = ref([])
 const inputEl = ref(null)
 let debounceTimer = null
 
@@ -52,13 +53,14 @@ watch(query, () => {
 let searchSeq = 0
 async function searchFiles() {
   const q = query.value.trim()
-  if (!q) { searchSeq++; files.value = []; return }
+  if (!q) { searchSeq++; files.value = []; parsedChips.value = []; return }
   const seq = ++searchSeq
   try {
     const r = await api('quick_search', q, 8)
     if (seq !== searchSeq) return
-    const ql = q.toLowerCase()
-    // 准度：前缀精确命中排最前，其余保留后端 FTS5 BM25 相关度顺序（ES2019 稳定排序）
+    parsedChips.value = r.parsed_chips || []
+    const ql = (r.parsed_text || q).toLowerCase()
+    // 准度：前缀精确命中排最前，其余保留后端相关度顺序
     const list = (r.items || []).slice().sort((a, b) => {
       const al = (a.name || '').toLowerCase().startsWith(ql) ? 0 : 1
       const bl = (b.name || '').toLowerCase().startsWith(ql) ? 0 : 1
@@ -66,7 +68,7 @@ async function searchFiles() {
     })
     files.value = list
   } catch (e) {
-    if (seq === searchSeq) files.value = []
+    if (seq === searchSeq) { files.value = []; parsedChips.value = [] }
   }
 }
 
@@ -74,6 +76,7 @@ function open() {
   show.value = true
   query.value = ''
   files.value = []
+  parsedChips.value = []
   active.value = 0
   nextTick(() => inputEl.value?.focus())
 }
@@ -142,6 +145,12 @@ onUnmounted(() => {
       <div class="fb-ql">
         <input ref="inputEl" v-model="query" class="fb-ql-input"
           :placeholder="t('ql.ph')" spellcheck="false" @keydown="onInputKeydown" />
+        <div v-if="parsedChips.length" style="display:flex;flex-wrap:wrap;gap:6px;padding:6px 14px;border-bottom:1px solid var(--fb-border,#e8e8e8);font-size:12px">
+          <span v-for="ch in parsedChips" :key="ch.key"
+            style="padding:1px 8px;border-radius:999px;background:rgba(10,125,84,.12);color:var(--fb-accent,#0a7d54)">
+            {{ ch.label }}
+          </span>
+        </div>
         <div class="fb-ql-list">
           <div v-for="(it, idx) in items" :key="it.kind + ':' + it.key"
             class="fb-ql-item" :class="{ active: idx === active }"

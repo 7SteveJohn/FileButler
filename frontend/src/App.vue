@@ -2,7 +2,7 @@
 import { h, ref, computed, watch, watchEffect, nextTick, onUnmounted, onMounted, onErrorCaptured } from 'vue'
 import {
   NConfigProvider, NMessageProvider, NLayout, NLayoutSider, NLayoutContent,
-  NMenu, NText, NButton, NIcon, NDropdown, NModal, NSpace, NAlert,
+  NMenu, NText, NButton, NIcon, NDropdown, NModal, NSpace, NAlert, NProgress,
   NRadioGroup, NRadioButton, NCheckbox,
   zhCN, dateZhCN, enUS, dateEnUS, darkTheme,
 } from 'naive-ui'
@@ -28,7 +28,7 @@ const naiveLocale = computed(() => (locale.value === 'en' ? enUS : zhCN))
 const naiveDateLocale = computed(() => (locale.value === 'en' ? dateEnUS : dateZhCN))
 
 // 侧栏版本号：从后端读取（不再硬编码，避免发版忘改）
-import { api, on } from './lib/bridge'
+import { api, on, migrationStatus } from './lib/bridge'
 const appVer = ref('…')
 api('app_version').then((r) => (appVer.value = r.version)).catch(() => (appVer.value = ''))
 
@@ -42,14 +42,42 @@ const themeDef = computed(() => THEMES[resolveThemeKey(themeKey.value, sysDark.v
 const naiveTheme = computed(() => (themeDef.value.dark ? darkTheme : null))
 
 // 后端恢复 + 变更持久化
-api('get_ui_state').then(({ state }) => {
-  if (!state) return
-  if (state.lang) setLocale(state.lang, false)
-  if (state.theme) themeKey.value = state.theme
-  if (state.last_view && _VIEWS.includes(state.last_view)) view.value = state.last_view
-  if (state.sider_collapsed != null) collapsed.value = state.sider_collapsed === '1'
-  showOnboarding.value = state.onboarded !== '1'
+function loadUiState() {
+  return api('get_ui_state').then(({ state, migrating }) => {
+    if (migrating || !state) return
+    if (state.lang) setLocale(state.lang, false)
+    if (state.theme) themeKey.value = state.theme
+    if (state.last_view && _VIEWS.includes(state.last_view)) view.value = state.last_view
+    if (state.sider_collapsed != null) collapsed.value = state.sider_collapsed === '1'
+    if (state.index_mode === 'fast' || state.index_mode === 'detailed') {
+      onboardIndexMode.value = state.index_mode
+    }
+    showOnboarding.value = state.onboarded !== '1'
+  }).catch(() => {})
+}
+loadUiState()
+
+// ---------- v1 → v2 无损分库升级进度 ----------
+const v2Mig = ref({ active: false, pct: 0, message: '', error: '' })
+migrationStatus().then((st) => {
+  if (st && st.active) {
+    v2Mig.value = { active: true, pct: Number(st.pct || 0), message: st.message || '', error: '' }
+  } else if (st && st.error) {
+    v2Mig.value = { active: false, pct: 0, message: '', error: String(st.error) }
+  }
 }).catch(() => {})
+on('v2_migration_progress', (ev) => {
+  if (!ev) return
+  v2Mig.value = { active: true, pct: Number(ev.pct || 0), message: ev.message || '', error: '' }
+})
+on('v2_migration_done', () => {
+  v2Mig.value = { active: false, pct: 100, message: '', error: '' }
+  loadUiState()
+  refreshKey.value += 1
+})
+on('v2_migration_error', (ev) => {
+  v2Mig.value = { active: false, pct: 0, message: '', error: (ev && ev.error) || 'Migration failed' }
+})
 
 watch(themeKey, (k) => { saveThemeKey(k); api('set_ui_state', 'theme', k).catch(() => {}) })
 watch(view, (v) => { localStorage.setItem('fb_last_view', v); api('set_ui_state', 'last_view', v).catch(() => {}) })
@@ -113,6 +141,7 @@ const showOnboarding = ref(false)
 const onboardRecDir = ref('')
 const onboardUseRecDir = ref(true)
 const onboardPerf = ref('low')
+const onboardIndexMode = ref('detailed')
 const onboardSaving = ref(false)
 
 async function loadOnboardingHints() {
@@ -141,10 +170,17 @@ async function finishOnboarding() {
   onboardSaving.value = true
   try {
     await api('set_index_perf_settings', onboardPerf.value).catch(() => {})
+    await api('set_ui_state', 'index_mode', onboardIndexMode.value).catch(() => {})
     if (onboardRecDir.value && onboardUseRecDir.value) {
       await api('switch_data_dir', onboardRecDir.value, false, 'copy').catch(() => {})
     }
     await api('set_ui_state', 'onboarded', '1').catch(() => {})
+    // 全新启动立即触发一次后台文件名编目，做到打开即用
+    api('rescan_library').catch(() => {})
+    // 若选择「详细索引库」，同时启动后台正文索引，开箱体验全文检索
+    if (onboardIndexMode.value === 'detailed') {
+      api('content_index_start').catch(() => {})
+    }
   } finally {
     onboardSaving.value = false
     showOnboarding.value = false
@@ -174,13 +210,7 @@ async function clearBannerThumbs() {
     clearingBannerThumbs.value = false
   }
 }
-function onGotoEvent(e) {
-  const target = e && e.detail
-  if (target && _VIEWS.includes(target)) view.value = target
-}
-window.addEventListener('fb-goto', onGotoEvent)
 onMounted(() => { loadDiskStatus() })
-onUnmounted(() => { window.removeEventListener('fb-goto', onGotoEvent) })
 
 // ---------- 自绘标题栏（frameless 窗口） ----------
 // 整条栏是 pywebview 拖拽区；logo/文字 pointer-events:none 保证 mousedown
@@ -251,7 +281,20 @@ const refreshKey = ref(0)
 const viewError = ref('')
 function onGlobalRefresh() { viewError.value = ''; refreshKey.value++ }
 function recoverView() { viewError.value = ''; refreshKey.value++ }
-function onGotoView(e) { viewError.value = ''; view.value = e.detail }
+function navigateTo(target, tab = '') {
+  if (!target || !_VIEWS.includes(target)) return
+  viewError.value = ''
+  if (target === 'settings' && tab) {
+    window.__fbPendingSettingsTab = tab
+    window.dispatchEvent(new CustomEvent('fb-settings-tab', { detail: tab }))
+  }
+  view.value = target
+}
+function onGotoView(e) {
+  const d = e && e.detail
+  if (typeof d === 'string') navigateTo(d)
+  else if (d && typeof d === 'object') navigateTo(d.view, d.tab || '')
+}
 watch(view, () => { viewError.value = '' })
 onErrorCaptured((err, _instance, info) => {
   console.error('[FileButler View Boundary]', info, err)
@@ -375,7 +418,7 @@ window.__fbSendToIngest = (names) => {
                         : t('diskBanner.warn', { drive: diskBanner.drive, free: diskBanner.free_gb }) }}
                     </span>
                     <n-space size="small">
-                      <n-button size="tiny" type="primary" secondary @click="view = 'settings'">
+                      <n-button size="tiny" type="primary" secondary @click="navigateTo('settings', 'storage')">
                         {{ t('diskBanner.goMigrate') }}
                       </n-button>
                       <n-button size="tiny" secondary :loading="clearingBannerThumbs" @click="clearBannerThumbs">
@@ -401,6 +444,25 @@ window.__fbSendToIngest = (names) => {
         <!-- Ctrl+K 快速唤起（全局） -->
         <QuickLauncher />
 
+        <!-- v1 → v2 无损分库升级遮罩（仅首次升级旧版数据库时展示） -->
+        <n-modal :show="v2Mig.active || !!v2Mig.error" preset="card" style="width:480px"
+          :mask-closable="false" :closable="!!v2Mig.error" :title="t('migration.title')"
+          @close="v2Mig.error = ''">
+          <n-space vertical size="medium">
+            <n-alert v-if="v2Mig.error" type="error" :bordered="false">
+              {{ v2Mig.error }}
+            </n-alert>
+            <template v-else>
+              <n-text depth="2" style="font-size:13px">{{ t('migration.desc') }}</n-text>
+              <n-progress type="line" :percentage="Math.round(v2Mig.pct || 0)" :indicator-placement="'inside'" processing />
+              <n-text depth="3" style="font-size:12px">{{ v2Mig.message || t('migration.preparing') }}</n-text>
+              <n-alert type="info" :bordered="false" style="font-size:12px">
+                {{ t('migration.safeNote') }}
+              </n-alert>
+            </template>
+          </n-space>
+        </n-modal>
+
         <!-- 首次运行引导 -->
         <n-modal :show="showOnboarding" preset="card" style="width:520px"
           :mask-closable="false" :closable="false" :title="t('onboarding.title')">
@@ -419,6 +481,18 @@ window.__fbSendToIngest = (names) => {
                 {{ t('onboarding.diskRecUse', { dir: onboardRecDir }) }}
               </n-checkbox>
             </n-alert>
+            <div>
+              <n-text depth="3" style="font-size:12px">{{ t('onboarding.indexModeTitle') }}</n-text>
+              <div style="margin-top:8px">
+                <n-radio-group v-model:value="onboardIndexMode" size="small">
+                  <n-radio-button value="detailed">{{ t('onboarding.indexDetailed') }}</n-radio-button>
+                  <n-radio-button value="fast">{{ t('onboarding.indexFast') }}</n-radio-button>
+                </n-radio-group>
+                <div style="margin-top:6px;font-size:12px;opacity:.68">
+                  {{ onboardIndexMode === 'detailed' ? t('onboarding.indexDetailedDesc') : t('onboarding.indexFastDesc') }}
+                </div>
+              </div>
+            </div>
             <div>
               <n-text depth="3" style="font-size:12px">{{ t('onboarding.perfTitle') }}</n-text>
               <div style="margin-top:8px">

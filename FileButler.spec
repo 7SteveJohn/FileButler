@@ -5,6 +5,10 @@ datas = [('frontend/dist', 'frontend/dist'), ('icon', 'icon')]
 binaries = []
 hiddenimports = [
     'backend.dpapi',
+    'backend.memindex',
+    'backend.nlquery',
+    'backend.ai_scope',
+    'backend.knowledge.clip_img',
     'backend.knowledge.kb_mind',
     'backend.knowledge.user_memory',
     'backend.shihai',

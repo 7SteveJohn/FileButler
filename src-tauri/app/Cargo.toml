@@ -1,0 +1,46 @@
+[package]
+name = "filebutler-app"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[[bin]]
+name = "FileButler"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+url.workspace = true
+percent-encoding.workspace = true
+tauri.workspace = true
+tauri-plugin-global-shortcut.workspace = true
+rfd.workspace = true
+image.workspace = true
+windows.workspace = true
+fb-storage.workspace = true
+fb-sidecar.workspace = true
+fb-nlquery.workspace = true
+fb-catalog.workspace = true
+fb-vector.workspace = true
+fb-scheduler.workspace = true
+fb-fsops.workspace = true
+fb-usn-svc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

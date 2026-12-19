@@ -38,9 +38,18 @@ AI 默认跑在你本机的 [Ollama](https://ollama.com) 开源模型上——�
 | 重复文件删完才后悔 | **不删除**，移进「待清理」文件夹，随时还原 |
 | 装个 AI 又要账号又要充值 | 默认用本机开源模型，零成本；想接 LM Studio 或云端 API 也随你 |
 
+## v2.0.0 重大更新
+
+- **全新原生架构**：桌面壳层与核心引擎全面升级为 **Tauri v2 + Rust**，文件编目、内存索引、自然语言解析、向量检索、文件操作与任务调度全部原生运行；AI 与文档解析拆分为按需启动、空闲自动回收的独立瘦身子进程。
+- **四库隔离存储与无损自动升级**：单库拆分为 `user.db` / `catalog.db` / `content.db` / `knowledge.db` 四库独立管理，消除写锁竞争并降低磁盘占用；首次启动自动检测 1.x 旧库，后台流式无损迁移并保留原有配置与模型。
+- **可选 NTFS 极速索引服务**：安装向导与首次引导新增「详细索引库」与「NTFS 快速索引」选择，设置页支持一键 UAC 启停只读系统服务 `FileButlerUsnSvc`。
+- **大白话自然语言搜文件**：零模型本地毫秒级解析时间、大小、格式与口语词，同步下推文件名、正文、知识库与画面语义多路检索；搜索框下方实时展示可删减的条件胶囊，并支持可选 AI 深度理解。
+- **本地多模态与知识库升级**：支持 Ollama 自动探测与拉起、LM Studio 与 OpenAI 兼容云端 API 混搭接入；新增内置轻量搜图（Chinese-CLIP ONNX）、统一 ONNX 模型目录管理与一键无损搬迁、自动过滤系统/隐藏噪音条目。
+- **界面全面焕新**：概览页重构为桌面级 Bento 布局与多段彩色存储条；三套重构主题（晨纸白 / 云雾灰 / 曜石黑）；去术语化 5 分区设置与任务中心抽屉；4 场景文件整理流程；全局文案精简及更协调的 Windows 原生字体混排。
+
 ## 30 秒上手
 
-1. 到 [Releases](https://github.com/7SteveJohn/FileButler/releases/latest) 下载 `FileButler-Setup-1.5.5.exe`（约 61 MB），双击安装——**不需要管理员权限**，装在当前用户目录下
+1. 到 [Releases](https://github.com/7SteveJohn/FileButler/releases/latest) 下载 `FileButler-Setup-2.0.0.exe`（约 62.8 MB），双击安装——**不需要管理员权限**，装在当前用户目录下（安装向导可按需选盘、选择「详细索引」或「NTFS 快速索引」及可选安装 `FileButlerUsnSvc` 极速索引服务）
 2. 首次启动自动扫描桌面 / 文档 / 下载 / 图片 / 视频 / 音乐，几秒后就能搜到东西
 3. 想要「问答」和「按意思搜」：装 [Ollama](https://ollama.com)，设置页按显卡推荐一键下载模型（`qwen3` 系列 + 向量模型 `bge-m3`）
 4. 已经有 LM Studio 或云端 API？设置页「模型接入方式」直接切，不必装 Ollama
@@ -67,8 +76,8 @@ AI 默认跑在你本机的 [Ollama](https://ollama.com) 开源模型上——�
 - **自动文件编目（只读）**：启动自动扫描桌面 / 文档 / 下载 / 图片 / 视频 / 音乐等用户目录，后台实时监控增删改，新文件几秒内可搜
 - **搜索语法**：`ext:pdf`、`size:>100mb`、`dm:本周`、`path:Desktop`、`path:"D:\项目 资料"`、`cat:图片`，可与关键词混用；`path:` 按磁盘上的真实路径匹配（含空格的路径加双引号即可；Windows 的用户目录实际叫 Desktop，不认中文别名，与 `dm:`/`cat:` 支持中文取值不同）；长词走 FTS5 全文索引，支持全拼 / 拼音首字母搜中文名（`baogao`、`bg` → 报告），可按相关度排序。日期关键词接受英文（`today` / `week` / `month` / `year`）或中文（`本周` / `本月`）；`cat:` 的取值固定用后端的中文分类名（`图片`、`文档`……），两种界面语言通用——列表里的分类标签只是翻译显示
 - **照片认拍摄时间**：时间筛选优先按 EXIF 拍摄时间（拷贝、整理文件不会打乱照片的时间线），没有拍摄时间的文件退回修改时间；iPhone 的 HEIC 同样支持缩略图、预览、拍摄时间与相似图检测
-- **自然语言搜索**：搜「上个月那份报价单」也能命中，走本地向量索引（需 Ollama）
-- **图片语义搜索 + OCR**：视觉模型（qwen2.5vl）为图片生成描述并转录图中文字，搜「日落」找照片、搜发票号找截图；没有视觉模型时自动降级到 Windows 内置 OCR（该功能默认关闭，需在设置页开启）
+- **自然语言搜索（零模型 + 可选向量/AI）**：直接输入「上周那个带预算表的 PDF 项目方案」「昨天拍的发票」「大于100M视频」，本地毫秒级解析时间/大小/格式/口语词并同步下推文件名、正文、知识库与画面语义多路检索；搜索框下方实时展示可微调的条件胶囊，复杂长句还可选用「AI 深度理解」拆解
+- **图片语义搜索 + OCR**：支持内置轻量搜图（Chinese-CLIP ONNX，特征去偏且自动跳过小图噪点），也可配合视觉模型（qwen2.5vl）生成描述并转录图中文字；没有视觉模型时自动降级到 Windows 内置 OCR（默认关闭，需在设置页开启）；内置 ONNX 模型默认跟随 Ollama 模型目录，支持自定义目录与一键无损搬迁
 - **内置预览**：文本 / 代码直接看，Markdown 渲染，Office 文档（`docx`/`xlsx`/`pptx`）与压缩包（`zip`/`tar.*`）免解压目录预览，PDF 窗口内打开，图片（含 HEIC/TIFF）大图预览，音视频内置播放与拖动；`Ctrl+F` 聚焦搜索，双击打开文件；从内容搜索或问答引用点进去会**直接定位到 PDF 的命中页、文本里高亮命中词**
 - **筛完不用重来**：当前筛选条件可一键保存，下次点开即用；常看的文件加星收藏、打标签、写备注
 - **批量操作**：多选后移动到 / 复制到 / 重命名（序列编号、`{date}_{parent}_{seq:03}` 模板命名、查找替换、AI 建议）/ 删除（进回收站）、复制路径
@@ -85,7 +94,7 @@ AI 默认跑在你本机的 [Ollama](https://ollama.com) 开源模型上——�
 
 ### 🗂️ 整理与清理：动手前先给你看一遍
 
-- **智能文件整理**：手动触发，规则 + 本地大模型批量分类（扫描表支持逐行手动微调目标分类）→ 生成整理计划 → 逐条预览勾选 → 执行移动 → **全程可撤销**（也能重做）；整理方案可存为模板
+- **智能文件整理（4 大清晰场景）**：规则 + 本地大模型批量分类（扫描表支持逐行手动微调目标分类）→ 生成整理计划 → 逐条预览勾选 → 执行移动 → **全程可撤销**（也能重做）；整理方案可存为模板
 - **重复文件 / 相似图片清理 + 待清理区管理**：三级哈希找精确重复，64 位感知哈希（`dHash`）找缩放 / 重压缩 / 连拍相似图 → 按规则或**组内并排对比预览**指定保留项 → 其余移入「待清理」隔离区（不删除，可撤销）；在**「待清理区」**标签页可随时查看各批次占用空间，确认无误后一键送入系统回收站彻底腾出磁盘
 - **顺带三个体检**：查找大文件、检测同步/编号冲突副本、清理空文件夹
 - **绝不静默移动**：每一步操作写入日志（时间 / 原路径 / 新路径），可按批次一键撤销
@@ -99,7 +108,7 @@ AI 默认跑在你本机的 [Ollama](https://ollama.com) 开源模型上——�
 - **深色模式**：跟随系统或手动切换
 - **低打扰后台索引**：提供低占用 / 均衡 / 极速三档性能策略（小批量错峰脉冲、图片入模自动缩放至 ≤1024px、短驻留用完即卸、支持「仅电脑空闲时运行」及图片描述随时停止）
 - **防爆 C 盘与存储瘦身**：首次启动自动推荐空闲非系统盘；数据盘 10 GB 预警 / 3 GB 自动熔断暂停后台索引与备份；向量支持 `float16` 半精度落盘（内存仍保持 `float32` 极速检索）、数据库自动备份采用 `.db.gz` 压缩归档、缩略图缓存支持上限配置与 LRU 淘汰
-- **设置分层与更新增强**：设置页支持「常用 / 高级」折叠分层；内置更新支持静默升级后自动拉起新版，以及自动/国内镜像下载源兜底（全程 SHA-256 校验）
+- **5 分区直白设置与任务中心抽屉**：按常规、AI 模型、智能搜索、存储与备份、高级 5 个分区组织，低频后台任务收纳至任务中心抽屉；内置更新支持静默升级后自动拉起新版，以及自动/国内镜像下载源兜底（全程 SHA-256 校验）
 - **数据目录可迁移**：设置页一键搬迁数据库与缓存到任意位置（指针文件方案，含完整性校验）
 - **数据库备份**：退出时每日自动备份保留 5 份，设置页可手动备份 / 恢复 / 压缩
 - **配置导入导出**：换机器搬设置不用重新配
@@ -108,8 +117,9 @@ AI 默认跑在你本机的 [Ollama](https://ollama.com) 开源模型上——�
 
 ### 🔒 隐私
 
-- 数据全部存本机 SQLite；默认不联网
-- 云端 API **可选**：只有你主动填了，才会把提问文本发给你指定的服务商；密钥仅保存在本机，界面打码不回显，保存前可「测试连接」验证
+- 数据全部存本机四库隔离 SQLite（`user.db` / `catalog.db` / `content.db` / `knowledge.db`）；默认不联网
+- 可选的 `FileButlerUsnSvc` 为严格只读 NTFS MFT/USN 索引服务，不写入磁盘业务文件
+- 云端 API **可选**：只有你主动填了，才会把提问文本发给你指定的服务商；密钥经 Windows DPAPI 本机加密保存，界面打码不回显，保存前可「测试连接」验证
 - 可以「对话走云端、向量化留本地」——省钱混搭，两者独立配置
 
 ## 界面一览
@@ -193,27 +203,27 @@ LM Studio 的 embedding 模型，全程不装 Ollama。
 <details>
 <summary>点开看架构、技术栈与目录结构</summary>
 
-界面 Vue 3 + Naive UI，外壳 pywebview（Chromium 内核），后端 Python 3.10+；
-存储用 SQLite（FTS5 全文索引 + 文档块向量索引 + 图片描述索引），检索为
-向量 + FTS 混合融合（RRF）；
-实时监控用 watchdog（带防抖）；预览服务只监听 `127.0.0.1` 并做白名单校验；
-打包走 PyInstaller（onedir）+ Inno Setup 安装包。
+桌面壳与核心引擎为 **Tauri v2 + Rust**，界面 Vue 3 + Naive UI（Vite 单文件内嵌），AI 与文档解析拆分为按需懒启动、空闲自动回收的瘦身 Python 子进程（`fb-ai-worker`，Windows Named Pipe JSON-RPC 2.0 通信）。
+存储拆分为四库隔离单写者 SQLite：`user.db`（配置与状态）、`catalog.db`（文件编目 + 常驻内存索引快照）、`content.db`（正文 FTS5）、`knowledge.db`（知识库与向量），向量检索引擎基于 USearch，检索为向量 + FTS 混合融合（RRF）。
+可选的 `FileButlerUsnSvc` 提供严格只读 NTFS MFT / USN Journal 极速索引；打包走 `scripts/build_v2_portable.py` + Inno Setup 安装包。
 
 ```
-main.py               入口（托盘常驻；--dev 连接 Vite 开发服务器）
-backend/
-  api.py              pywebview JS 桥接 API + 自动化装配
-  ollama_client.py    Ollama 客户端（批量 embed / 模型下载删除 / 图片理解）
-  db.py               SQLite + 向量检索（文档块 + 图片描述两套索引）
-  fileindex.py        文件总索引（自动编目 + 文件名搜索）
-  watcher.py          watchdog 实时监控（防抖 + 自动知识库/图片队列）
-  hotkey.py           Win32 原生全局热键（RegisterHotKey，零键盘钩子开销）
-  office_preview.py   Office 文档与 zip/tar 压缩包只读 HTML 预览
-  thumbserver.py      缩略图/预览服务（仅 127.0.0.1，白名单校验，支持 HTTP Range）
-  core/               扫描 / 规则 / 批量分类 / 计划 / 执行撤销 / 去重
-  knowledge/          解析 / 切块 / 索引 / RAG / 图片语义
-frontend/             Vue 3 + Naive UI（Vite 构建为单文件内嵌）
-tests/                自动化测试
+src-tauri/
+  app/                Tauri v2 原生桌面壳、托盘、热键、DWM 与命令路由
+  crates/
+    fb-storage/       四库隔离存储与单写者仓储
+    fb-catalog/       文件编目、监控与常驻内存索引快照
+    fb-nlquery/       零模型大白话自然语言解析器
+    fb-vector/        USearch 向量检索与去偏过滤
+    fb-fsops/         原生文件操作、整理执行/撤销与去重
+    fb-scheduler/     低打扰后台任务调度器
+    fb-sidecar/       Named Pipe Sidecar 生命周期管理
+    fb-usn-svc/       可选只读 NTFS MFT/USN 极速索引服务
+worker/               按需启动的瘦身 AI 与文档解析子进程
+backend/              共享解析、知识库、模型适配与 RAG 逻辑
+frontend/             Vue 3 + Naive UI（Vite 单文件内嵌）
+contracts/            四库 Schema 与 RPC 契约
+tests/                Python 与契约自动化测试
 ```
 
 **三条值得知道的设计约束：**
@@ -251,18 +261,16 @@ cd frontend && npm run dev
 ### 重新打包
 
 ```bash
-cd frontend && npm run build && cd ..
-.venv\Scripts\python -m PyInstaller --noconfirm FileButler.spec
-.venv\Scripts\python scripts\release.py --version 1.4.5 --build
+.venv\Scripts\python scripts\build_v2_portable.py
+"%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" FileButler.iss
 ```
 
 ### 测试
 
 ```bash
 .venv\Scripts\python tests\run_all.py           # 统一测试入口（自动沙盒隔离跑全部离线套件）
-.venv\Scripts\python tests\test_core.py         # 整理引擎（不需要 Ollama）
-.venv\Scripts\python tests\test_fileindex.py    # 自动扫描/监控/缩略图（不需要 Ollama）
-.venv\Scripts\python tests\test_maint_v145.py   # 热键/规则/音频与压缩包预览/隔离区/双语对称守卫
+cd src-tauri && cargo clippy --workspace --all-targets -- -D warnings
+cd src-tauri && cargo test --workspace          # Rust 9 个 crate 单元测试与契约回归
 .venv\Scripts\python tests\test_ai_classify.py  # AI 分类实测（需 Ollama）
 .venv\Scripts\python tests\test_rag.py          # 知识库端到端（需 Ollama + bge-m3）
 ```
@@ -273,7 +281,7 @@ cd frontend && npm run build && cd ..
 
 FileButler 站在这些开源项目的肩膀上，特别感谢小米开源的 **[Xiaomi-OCR-0](https://github.com/xiaomi-research/Xiaomi-OCR-0)**——0.8B 的文档解析模型，本应用扫描件 OCR 能力的核心。
 
-同时感谢 [Qwen3](https://github.com/QwenLM/Qwen3)（对话模型）、[bge-m3](https://huggingface.co/BAAI/bge-m3)（向量检索）、[pywebview](https://pywebview.flow.dev/)、[PyMuPDF](https://pymupdf.readthedocs.io/)、[pypinyin](https://github.com/mozillazg/python-pinyin) 与 [Naive UI](https://www.naiveui.com/)。
+同时感谢 [Tauri](https://tauri.app/)、[USearch](https://github.com/unum-cloud/usearch)、[Qwen3](https://github.com/QwenLM/Qwen3)（对话模型）、[bge-m3](https://huggingface.co/BAAI/bge-m3)（向量检索）、[Chinese-CLIP](https://github.com/OFA-Sys/Chinese-CLIP)（轻量本地搜图）、[PyMuPDF](https://pymupdf.readthedocs.io/)、[pypinyin](https://github.com/mozillazg/python-pinyin) 与 [Naive UI](https://www.naiveui.com/)。
 
 ## 许可证
 

@@ -1,0 +1,1633 @@
+{
+  "version": "2.0.0",
+  "transport": {
+    "kind": "windows_named_pipe",
+    "pipe_pattern": "\\\\.\\pipe\\filebutler-worker-{pid}-{nonce}",
+    "framing": "ndjson_utf8",
+    "auth": "session_token_handshake",
+    "lifecycle": {
+      "lazy_start": true,
+      "idle_recycle_seconds": 900,
+      "job_object_kill_on_close": true,
+      "max_restarts_per_5m": 3
+    }
+  },
+  "control_methods": {
+    "$/handshake": {
+      "params": [
+        "token",
+        "data_dir",
+        "protocol_version"
+      ],
+      "result": {
+        "ok": "bool",
+        "pid": "int",
+        "version": "str"
+      }
+    },
+    "$/ping": {
+      "params": [],
+      "result": {
+        "ok": "bool",
+        "rss_mb": "float",
+        "active_jobs": "int"
+      }
+    },
+    "$/cancel": {
+      "params": [
+        "id"
+      ],
+      "notification": true
+    },
+    "$/event": {
+      "direction": "worker_to_host",
+      "params": [
+        "name",
+        "payload"
+      ],
+      "notification": true
+    },
+    "$/sync_outbox": {
+      "params": [
+        "max_id"
+      ],
+      "result": {
+        "acked": "int"
+      }
+    },
+    "$/shutdown": {
+      "params": [
+        "reason"
+      ],
+      "result": {
+        "ok": "bool"
+      }
+    }
+  },
+  "summary": {
+    "host_internal": 7,
+    "rust": 119,
+    "hybrid": 3,
+    "sidecar": 101
+  },
+  "methods": {
+    "set_window": {
+      "owner": "host_internal",
+      "args": [
+        "window"
+      ],
+      "starts_sidecar": false
+    },
+    "set_restart_handler": {
+      "owner": "host_internal",
+      "args": [
+        "fn"
+      ],
+      "starts_sidecar": false
+    },
+    "set_hide_to_tray_handler": {
+      "owner": "host_internal",
+      "args": [
+        "fn"
+      ],
+      "starts_sidecar": false
+    },
+    "set_quit_handler": {
+      "owner": "host_internal",
+      "args": [
+        "fn"
+      ],
+      "starts_sidecar": false
+    },
+    "set_hotkey_handler": {
+      "owner": "host_internal",
+      "args": [
+        "fn"
+      ],
+      "starts_sidecar": false
+    },
+    "win_minimize": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "win_toggle_maximize": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "win_state": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "win_close": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "set_visible": {
+      "owner": "host_internal",
+      "args": [
+        "visible"
+      ],
+      "starts_sidecar": false
+    },
+    "start_services": {
+      "owner": "host_internal",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "index_all_auto_folders": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "describe_backlog": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "stop_img_describe": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "rescan_library": {
+      "owner": "rust",
+      "args": [
+        "after"
+      ],
+      "starts_sidecar": false
+    },
+    "content_index_status": {
+      "owner": "sidecar",
+      "args": [
+        "with_plan"
+      ],
+      "starts_sidecar": true
+    },
+    "content_index_budget": {
+      "owner": "sidecar",
+      "args": [
+        "max_docs",
+        "max_body_bytes"
+      ],
+      "starts_sidecar": true
+    },
+    "content_index_start": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "content_index_stop": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "content_index_reset": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "content_search": {
+      "owner": "rust",
+      "args": [
+        "query",
+        "limit"
+      ],
+      "starts_sidecar": false
+    },
+    "lib_stats": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "thumb_base": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "llm_provider_status": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "save_llm_provider": {
+      "owner": "sidecar",
+      "args": [
+        "mode",
+        "api_base",
+        "api_key",
+        "chat_model",
+        "embed_source",
+        "embed_model"
+      ],
+      "starts_sidecar": true
+    },
+    "list_api_models": {
+      "owner": "sidecar",
+      "args": [
+        "base",
+        "key"
+      ],
+      "starts_sidecar": true
+    },
+    "reveal_api_key": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "detect_local_llm": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "test_llm_provider": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "get_status": {
+      "owner": "hybrid",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "pick_folder": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "open_path": {
+      "owner": "rust",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": false
+    },
+    "open_location": {
+      "owner": "rust",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": false
+    },
+    "summarize_file": {
+      "owner": "sidecar",
+      "args": [
+        "path",
+        "max_chars"
+      ],
+      "starts_sidecar": true
+    },
+    "open_url": {
+      "owner": "rust",
+      "args": [
+        "url"
+      ],
+      "starts_sidecar": false
+    },
+    "get_ui_state": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "set_ui_state": {
+      "owner": "rust",
+      "args": [
+        "key",
+        "value"
+      ],
+      "starts_sidecar": false
+    },
+    "ocr_status": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "ocr_extract": {
+      "owner": "rust",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": false
+    },
+    "file_hash": {
+      "owner": "rust",
+      "args": [
+        "path",
+        "algo"
+      ],
+      "starts_sidecar": false
+    },
+    "find_conflict_files": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "export_config": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "import_config": {
+      "owner": "rust",
+      "args": [
+        "payload_str"
+      ],
+      "starts_sidecar": false
+    },
+    "quick_search": {
+      "owner": "rust",
+      "args": [
+        "query",
+        "limit",
+        "disabled_chips"
+      ],
+      "starts_sidecar": false
+    },
+    "scan_folder": {
+      "owner": "rust",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": false
+    },
+    "ai_classify": {
+      "owner": "sidecar",
+      "args": [
+        "files"
+      ],
+      "starts_sidecar": true
+    },
+    "build_plan": {
+      "owner": "rust",
+      "args": [
+        "files",
+        "target_root",
+        "category_map",
+        "images_by_year"
+      ],
+      "starts_sidecar": false
+    },
+    "execute_plan": {
+      "owner": "rust",
+      "args": [
+        "rows"
+      ],
+      "starts_sidecar": false
+    },
+    "undo_batch": {
+      "owner": "rust",
+      "args": [
+        "batch_id"
+      ],
+      "starts_sidecar": false
+    },
+    "redo_batch": {
+      "owner": "rust",
+      "args": [
+        "batch_id"
+      ],
+      "starts_sidecar": false
+    },
+    "history": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "batch_operations": {
+      "owner": "rust",
+      "args": [
+        "batch_id"
+      ],
+      "starts_sidecar": false
+    },
+    "find_duplicates": {
+      "owner": "rust",
+      "args": [
+        "files"
+      ],
+      "starts_sidecar": false
+    },
+    "find_similar_images": {
+      "owner": "rust",
+      "args": [
+        "files",
+        "threshold"
+      ],
+      "starts_sidecar": false
+    },
+    "rename_files": {
+      "owner": "rust",
+      "args": [
+        "rows"
+      ],
+      "starts_sidecar": false
+    },
+    "ai_rename": {
+      "owner": "sidecar",
+      "args": [
+        "files"
+      ],
+      "starts_sidecar": true
+    },
+    "transfer_files": {
+      "owner": "rust",
+      "args": [
+        "paths",
+        "dest",
+        "mode"
+      ],
+      "starts_sidecar": false
+    },
+    "trash_files": {
+      "owner": "rust",
+      "args": [
+        "paths"
+      ],
+      "starts_sidecar": false
+    },
+    "space_analysis": {
+      "owner": "rust",
+      "args": [
+        "root"
+      ],
+      "starts_sidecar": false
+    },
+    "list_tags": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "add_tag": {
+      "owner": "rust",
+      "args": [
+        "name"
+      ],
+      "starts_sidecar": false
+    },
+    "rename_tag": {
+      "owner": "rust",
+      "args": [
+        "tag_id",
+        "name"
+      ],
+      "starts_sidecar": false
+    },
+    "delete_tag": {
+      "owner": "rust",
+      "args": [
+        "tag_id"
+      ],
+      "starts_sidecar": false
+    },
+    "list_file_tags": {
+      "owner": "rust",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": false
+    },
+    "set_file_tags": {
+      "owner": "rust",
+      "args": [
+        "path",
+        "tag_ids"
+      ],
+      "starts_sidecar": false
+    },
+    "auto_organize_status": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "set_auto_organize": {
+      "owner": "rust",
+      "args": [
+        "enabled",
+        "mode",
+        "root"
+      ],
+      "starts_sidecar": false
+    },
+    "app_version": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "get_update_settings": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "get_index_perf_settings": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "set_index_perf_settings": {
+      "owner": "rust",
+      "args": [
+        "profile",
+        "embed_cpu_only",
+        "idle_only",
+        "idle_seconds"
+      ],
+      "starts_sidecar": false
+    },
+    "system_disks": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "disk_status": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "compress_vectors": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "get_thumb_cache_settings": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "set_thumb_cache_settings": {
+      "owner": "rust",
+      "args": [
+        "max_mb"
+      ],
+      "starts_sidecar": false
+    },
+    "clear_thumb_cache": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "set_update_settings": {
+      "owner": "rust",
+      "args": [
+        "mode",
+        "mirror_prefix",
+        "check_url"
+      ],
+      "starts_sidecar": false
+    },
+    "check_update": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "download_update": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "download_rollback": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "rollback_target": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "install_update": {
+      "owner": "rust",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": false
+    },
+    "kb_folders": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "kb_add_folder": {
+      "owner": "sidecar",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_failed_files": {
+      "owner": "sidecar",
+      "args": [
+        "folder_id"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_files": {
+      "owner": "sidecar",
+      "args": [
+        "folder_id",
+        "limit"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_remove_folder": {
+      "owner": "sidecar",
+      "args": [
+        "folder_id"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_index": {
+      "owner": "sidecar",
+      "args": [
+        "folder_id"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_index_cancel": {
+      "owner": "sidecar",
+      "args": [
+        "folder_id"
+      ],
+      "starts_sidecar": true
+    },
+    "search": {
+      "owner": "sidecar",
+      "args": [
+        "query",
+        "k",
+        "scope"
+      ],
+      "starts_sidecar": true
+    },
+    "ask": {
+      "owner": "sidecar",
+      "args": [
+        "query",
+        "history",
+        "scope"
+      ],
+      "starts_sidecar": true
+    },
+    "ask_cancel": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "kb_tree": {
+      "owner": "sidecar",
+      "args": [
+        "folder_id",
+        "collection_id",
+        "tag_ids"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_file_chunks": {
+      "owner": "sidecar",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_file_outline": {
+      "owner": "sidecar",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_index_file": {
+      "owner": "sidecar",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_retry_failed": {
+      "owner": "sidecar",
+      "args": [
+        "folder_id"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_embed_drift": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "kb_collections": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "kb_create_collection": {
+      "owner": "sidecar",
+      "args": [
+        "name",
+        "description",
+        "color",
+        "paths"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_delete_collection": {
+      "owner": "sidecar",
+      "args": [
+        "collection_id"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_set_collection_files": {
+      "owner": "sidecar",
+      "args": [
+        "collection_id",
+        "paths",
+        "mode"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_facts": {
+      "owner": "sidecar",
+      "args": [
+        "topic",
+        "tier",
+        "state",
+        "query",
+        "limit"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_fact_add": {
+      "owner": "sidecar",
+      "args": [
+        "text",
+        "topic",
+        "tier",
+        "quote",
+        "src_path",
+        "locator",
+        "pinned",
+        "supersede_fid"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_fact_edit": {
+      "owner": "sidecar",
+      "args": [
+        "fid",
+        "new_text",
+        "topic"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_fact_pin": {
+      "owner": "sidecar",
+      "args": [
+        "fid",
+        "pinned"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_fact_tier": {
+      "owner": "sidecar",
+      "args": [
+        "fid",
+        "tier"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_fact_invalidate": {
+      "owner": "sidecar",
+      "args": [
+        "fid"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_fact_restore": {
+      "owner": "sidecar",
+      "args": [
+        "fid"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_fact_delete": {
+      "owner": "sidecar",
+      "args": [
+        "fid"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_facts_purge_archived": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "kb_shadow_list": {
+      "owner": "sidecar",
+      "args": [
+        "status"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_shadow_approve": {
+      "owner": "sidecar",
+      "args": [
+        "shadow_id"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_shadow_dismiss": {
+      "owner": "sidecar",
+      "args": [
+        "shadow_id"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_extract_shadow": {
+      "owner": "sidecar",
+      "args": [
+        "question",
+        "answer",
+        "sources",
+        "auto_commit"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_extract_from_scope": {
+      "owner": "sidecar",
+      "args": [
+        "scope",
+        "limit_docs",
+        "auto_commit"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_graph": {
+      "owner": "sidecar",
+      "args": [
+        "scope",
+        "limit_docs"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_link_add": {
+      "owner": "sidecar",
+      "args": [
+        "src_id",
+        "dst_id",
+        "label"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_link_remove": {
+      "owner": "sidecar",
+      "args": [
+        "src_id",
+        "dst_id"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_overview": {
+      "owner": "sidecar",
+      "args": [
+        "scope"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_related_docs": {
+      "owner": "sidecar",
+      "args": [
+        "path",
+        "limit"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_save_note": {
+      "owner": "sidecar",
+      "args": [
+        "folder_id",
+        "rel_name",
+        "content"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_update_note": {
+      "owner": "sidecar",
+      "args": [
+        "path",
+        "content"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_export_facts_md": {
+      "owner": "sidecar",
+      "args": [
+        "folder_id"
+      ],
+      "starts_sidecar": true
+    },
+    "mem_list": {
+      "owner": "sidecar",
+      "args": [
+        "state",
+        "query",
+        "topic_prefix"
+      ],
+      "starts_sidecar": true
+    },
+    "mem_add": {
+      "owner": "sidecar",
+      "args": [
+        "text",
+        "kind",
+        "topic",
+        "pinned"
+      ],
+      "starts_sidecar": true
+    },
+    "mem_edit": {
+      "owner": "sidecar",
+      "args": [
+        "fid",
+        "new_text"
+      ],
+      "starts_sidecar": true
+    },
+    "mem_pin": {
+      "owner": "sidecar",
+      "args": [
+        "fid",
+        "pinned"
+      ],
+      "starts_sidecar": true
+    },
+    "mem_forget": {
+      "owner": "sidecar",
+      "args": [
+        "fid"
+      ],
+      "starts_sidecar": true
+    },
+    "mem_restore": {
+      "owner": "sidecar",
+      "args": [
+        "fid"
+      ],
+      "starts_sidecar": true
+    },
+    "mem_forget_all": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "mem_shadow_list": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "mem_shadow_approve": {
+      "owner": "sidecar",
+      "args": [
+        "ids"
+      ],
+      "starts_sidecar": true
+    },
+    "mem_doctor": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "mem_set_enabled": {
+      "owner": "sidecar",
+      "args": [
+        "enabled"
+      ],
+      "starts_sidecar": true
+    },
+    "mem_get_enabled": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "mem_graph": {
+      "owner": "sidecar",
+      "args": [
+        "state"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_action": {
+      "owner": "sidecar",
+      "args": [
+        "action",
+        "scope"
+      ],
+      "starts_sidecar": true
+    },
+    "kb_ask_attachment": {
+      "owner": "sidecar",
+      "args": [
+        "prompt",
+        "file_path",
+        "image_b64"
+      ],
+      "starts_sidecar": true
+    },
+    "save_ollama_settings": {
+      "owner": "sidecar",
+      "args": [
+        "host",
+        "chat_model",
+        "keep_alive",
+        "preload",
+        "num_ctx",
+        "ocr_model"
+      ],
+      "starts_sidecar": true
+    },
+    "clip_img_status": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "clip_img_toggle": {
+      "owner": "sidecar",
+      "args": [
+        "enabled"
+      ],
+      "starts_sidecar": true
+    },
+    "clip_img_download": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "clip_img_delete": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "clip_img_index_now": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "clip_img_stop": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "search_visual_images": {
+      "owner": "sidecar",
+      "args": [
+        "query",
+        "disabled_chips",
+        "limit"
+      ],
+      "starts_sidecar": true
+    },
+    "rerank_status": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "set_rerank_enabled": {
+      "owner": "sidecar",
+      "args": [
+        "enabled"
+      ],
+      "starts_sidecar": true
+    },
+    "rerank_download": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "rerank_delete": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "recommend_model": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "pull_model": {
+      "owner": "sidecar",
+      "args": [
+        "model"
+      ],
+      "starts_sidecar": true
+    },
+    "get_rules": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "add_rule": {
+      "owner": "rust",
+      "args": [
+        "pattern",
+        "category",
+        "sub"
+      ],
+      "starts_sidecar": false
+    },
+    "delete_rule": {
+      "owner": "rust",
+      "args": [
+        "pattern"
+      ],
+      "starts_sidecar": false
+    },
+    "set_images_by_year": {
+      "owner": "rust",
+      "args": [
+        "enabled"
+      ],
+      "starts_sidecar": false
+    },
+    "global_search": {
+      "owner": "hybrid",
+      "args": [
+        "query",
+        "disabled_chips"
+      ],
+      "starts_sidecar": false
+    },
+    "ai_parse_query": {
+      "owner": "sidecar",
+      "args": [
+        "query"
+      ],
+      "starts_sidecar": true
+    },
+    "browse_files": {
+      "owner": "rust",
+      "args": [
+        "query",
+        "category",
+        "is_image",
+        "offset",
+        "limit",
+        "sort_by",
+        "sort_order",
+        "tag_ids",
+        "mtime_from",
+        "mtime_to",
+        "disabled_chips"
+      ],
+      "starts_sidecar": false
+    },
+    "export_csv": {
+      "owner": "rust",
+      "args": [
+        "query",
+        "category",
+        "sort_by",
+        "sort_order"
+      ],
+      "starts_sidecar": false
+    },
+    "watch_roots": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "get_ai_scope": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "set_ai_scope": {
+      "owner": "rust",
+      "args": [
+        "dirs"
+      ],
+      "starts_sidecar": false
+    },
+    "reset_ai_scope": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "pick_ai_scope_dir": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "dir_tree": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "dir_tree_children": {
+      "owner": "rust",
+      "args": [
+        "parent_path"
+      ],
+      "starts_sidecar": false
+    },
+    "save_search_history": {
+      "owner": "rust",
+      "args": [
+        "q"
+      ],
+      "starts_sidecar": false
+    },
+    "search_history": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "delete_search_history": {
+      "owner": "rust",
+      "args": [
+        "q"
+      ],
+      "starts_sidecar": false
+    },
+    "clear_search_history": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "list_saved_searches": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "save_search": {
+      "owner": "rust",
+      "args": [
+        "name",
+        "query"
+      ],
+      "starts_sidecar": false
+    },
+    "delete_saved_search": {
+      "owner": "rust",
+      "args": [
+        "name"
+      ],
+      "starts_sidecar": false
+    },
+    "list_empty_dirs": {
+      "owner": "rust",
+      "args": [
+        "root"
+      ],
+      "starts_sidecar": false
+    },
+    "trash_empty_dirs": {
+      "owner": "rust",
+      "args": [
+        "paths"
+      ],
+      "starts_sidecar": false
+    },
+    "add_watch_root": {
+      "owner": "rust",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": false
+    },
+    "remove_watch_root": {
+      "owner": "rust",
+      "args": [
+        "root_id"
+      ],
+      "starts_sidecar": false
+    },
+    "is_image_file": {
+      "owner": "rust",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": false
+    },
+    "delete_model": {
+      "owner": "sidecar",
+      "args": [
+        "model"
+      ],
+      "starts_sidecar": true
+    },
+    "list_models_detail": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "set_auto_kb": {
+      "owner": "sidecar",
+      "args": [
+        "enabled"
+      ],
+      "starts_sidecar": true
+    },
+    "set_auto_start_ollama": {
+      "owner": "sidecar",
+      "args": [
+        "enabled"
+      ],
+      "starts_sidecar": true
+    },
+    "set_stop_ollama_on_exit": {
+      "owner": "sidecar",
+      "args": [
+        "enabled"
+      ],
+      "starts_sidecar": true
+    },
+    "set_ollama_models_dir": {
+      "owner": "sidecar",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": true
+    },
+    "onnx_models_dir_status": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "set_onnx_models_dir": {
+      "owner": "sidecar",
+      "args": [
+        "path",
+        "migrate"
+      ],
+      "starts_sidecar": true
+    },
+    "shutdown_ollama": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "set_img_semantic": {
+      "owner": "sidecar",
+      "args": [
+        "enabled"
+      ],
+      "starts_sidecar": true
+    },
+    "img_semantic_status": {
+      "owner": "sidecar",
+      "args": [],
+      "starts_sidecar": true
+    },
+    "autostart_status": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "data_dir_status": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "open_data_dir": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "switch_data_dir": {
+      "owner": "rust",
+      "args": [
+        "new_dir",
+        "overwrite",
+        "mode"
+      ],
+      "starts_sidecar": false
+    },
+    "reset_data_dir": {
+      "owner": "rust",
+      "args": [
+        "overwrite"
+      ],
+      "starts_sidecar": false
+    },
+    "restart_app": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "set_titlebar_theme": {
+      "owner": "rust",
+      "args": [
+        "dark",
+        "bg",
+        "fg"
+      ],
+      "starts_sidecar": false
+    },
+    "preview_file": {
+      "owner": "hybrid",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": false
+    },
+    "qa_new_session": {
+      "owner": "rust",
+      "args": [
+        "title"
+      ],
+      "starts_sidecar": false
+    },
+    "qa_list_sessions": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "qa_messages": {
+      "owner": "rust",
+      "args": [
+        "session_id"
+      ],
+      "starts_sidecar": false
+    },
+    "qa_save_message": {
+      "owner": "rust",
+      "args": [
+        "session_id",
+        "role",
+        "content",
+        "sources"
+      ],
+      "starts_sidecar": false
+    },
+    "qa_delete_session": {
+      "owner": "rust",
+      "args": [
+        "session_id"
+      ],
+      "starts_sidecar": false
+    },
+    "dedupe_cleanup": {
+      "owner": "rust",
+      "args": [
+        "groups",
+        "keep_rule",
+        "dry_run",
+        "keep_paths"
+      ],
+      "starts_sidecar": false
+    },
+    "quarantine_status": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "quarantine_purge": {
+      "owner": "rust",
+      "args": [
+        "names"
+      ],
+      "starts_sidecar": false
+    },
+    "weekly_report": {
+      "owner": "rust",
+      "args": [
+        "force"
+      ],
+      "starts_sidecar": false
+    },
+    "weekly_report_html": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "save_weekly_report": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "backup_now": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "list_backups": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "restore_backup": {
+      "owner": "rust",
+      "args": [
+        "backup_path"
+      ],
+      "starts_sidecar": false
+    },
+    "db_maintenance_info": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "vacuum_db": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "list_templates": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "save_template": {
+      "owner": "rust",
+      "args": [
+        "name",
+        "target_root",
+        "images_by_year"
+      ],
+      "starts_sidecar": false
+    },
+    "delete_template": {
+      "owner": "rust",
+      "args": [
+        "template_id"
+      ],
+      "starts_sidecar": false
+    },
+    "set_autostart": {
+      "owner": "rust",
+      "args": [
+        "enabled"
+      ],
+      "starts_sidecar": false
+    },
+    "hotkey_status": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "set_hotkey": {
+      "owner": "rust",
+      "args": [
+        "enabled",
+        "combo"
+      ],
+      "starts_sidecar": false
+    },
+    "list_excludes": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "add_exclude": {
+      "owner": "rust",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": false
+    },
+    "remove_exclude": {
+      "owner": "rust",
+      "args": [
+        "rule_id"
+      ],
+      "starts_sidecar": false
+    },
+    "list_favorites": {
+      "owner": "rust",
+      "args": [],
+      "starts_sidecar": false
+    },
+    "add_favorite": {
+      "owner": "rust",
+      "args": [
+        "path",
+        "note"
+      ],
+      "starts_sidecar": false
+    },
+    "remove_favorite": {
+      "owner": "rust",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": false
+    },
+    "set_favorite_note": {
+      "owner": "rust",
+      "args": [
+        "path",
+        "note"
+      ],
+      "starts_sidecar": false
+    },
+    "is_favorite": {
+      "owner": "rust",
+      "args": [
+        "path"
+      ],
+      "starts_sidecar": false
+    }
+  }
+}

@@ -1,10 +1,12 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, onActivated } from 'vue'
 import {
-  NCard, NGrid, NGi, NStatistic, NTag, NSpace, NButton, NText, NSpin, NAlert,
-  NList, NListItem, NResult, NIcon,
+  NButton, NText, NSpin, NResult, NIcon, NSpace,
 } from 'naive-ui'
-import { FolderOpenOutline } from '@vicons/ionicons5'
+import {
+  FolderOpenOutline, BookOutline, SparklesOutline, TimeOutline,
+  ChevronForwardOutline, DownloadOutline, SettingsOutline,
+} from '@vicons/ionicons5'
 import { api, resetBridge, on } from '../lib/bridge'
 import { useMessage } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
@@ -22,6 +24,7 @@ const savingReport = ref(false)
 const loadingStatus = ref(true)
 const loadingReport = ref(true)
 const loadingSpace = ref(true)
+const rankTab = ref('dirs') // 'dirs' | 'big' | 'new'
 
 async function saveReport() {
   savingReport.value = true
@@ -38,7 +41,6 @@ async function saveReport() {
 async function refresh() {
   loading.value = true
   loadingStatus.value = loadingReport.value = loadingSpace.value = true
-  // 三块并行、各自填充：首屏壳立即可见，慢的（空间分析/周报）局部转圈
   api('get_status')
     .then((r) => { status.value = r })
     .catch((e) => { status.value = { error: String(e) } })
@@ -53,7 +55,7 @@ async function refresh() {
     .finally(() => { loadingSpace.value = false })
 }
 async function retry() {
-  resetBridge()      // 强制重连后端
+  resetBridge()
   await refresh()
 }
 const libStats = ref(null)
@@ -63,7 +65,6 @@ async function loadLib() {
 
 let offOllamaReady = null
 let lastLoadedAt = 0
-// Ollama 后台拉起就绪后后端会推事件：首屏先按离线渲染，就绪自动转在线（不再干等）
 onMounted(() => {
   offOllamaReady = on('ollama_ready', refresh)
   lastLoadedAt = Date.now()
@@ -71,7 +72,6 @@ onMounted(() => {
   loadLib()
 })
 onActivated(() => {
-  // KeepAlive 切回概览时刷新最新统计（首次挂载同 tick 内不重复拉）
   if (Date.now() - lastLoadedAt > 2500) {
     lastLoadedAt = Date.now()
     refresh()
@@ -95,226 +95,295 @@ const dateStr = computed(() => {
 })
 
 function fmtSize(n) {
-  if (n == null) return '-'
+  if (n == null) return '—'
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
   let i = 0
-  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++ }
-  return n.toFixed(1) + ' ' + units[i]
+  let v = Number(n) || 0
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
+  return (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + ' ' + units[i]
 }
 
-// 大数字缩写：854614 → 85 万（成熟产品的仪表盘读法，避免一长串数字）
-function fmtCount(n) {
+function fmtNum(n) {
   if (n == null) return '—'
-  if (n >= 10000) return (n / 10000).toFixed(n >= 100000 ? 0 : 1).replace(/\.0$/, '') + ' ' + t('dashboard.wan')
-  return String(n)
+  return Number(n).toLocaleString()
 }
 
-function goto(k) { window.dispatchEvent(new CustomEvent('fb-goto', { detail: k })) }
-function pct(n) {
-  if (!space.value || !space.value.total) return 0
-  return Math.max(1, Math.round((n / space.value.total) * 100))
+function goto(k, tab = '') {
+  const detail = tab ? { view: k, tab } : k
+  window.dispatchEvent(new CustomEvent('fb-goto', { detail }))
 }
+
+// 类别专属克制桌面色板
+const CAT_COLORS = {
+  image: '#4f8ff7',
+  video: '#8b6cf6',
+  doc: '#2ea078',
+  code: '#e59a38',
+  data: '#38a3b8',
+  archive: '#d96b78',
+  audio: '#6c8c9e',
+  other: '#9aa5b1',
+}
+function catColor(cat) {
+  return CAT_COLORS[cat] || '#9aa5b1'
+}
+
+const spaceSegments = computed(() => {
+  const list = space.value?.by_category || []
+  const total = Number(space.value?.total || 0)
+  if (!list.length || !total) return []
+  return list
+    .filter((c) => Number(c.size || 0) > 0)
+    .map((c) => {
+      const ratio = (Number(c.size) / total) * 100
+      return {
+        category: c.category,
+        label: catLabel(c.category),
+        size: Number(c.size),
+        pct: ratio,
+        pctText: ratio >= 1 ? `${Math.round(ratio)}%` : '<1%',
+        color: catColor(c.category),
+      }
+    })
+})
+
+const SYS_NOISE_FILES = new Set(['pagefile.sys', 'hiberfil.sys', 'swapfile.sys', 'dumpstack.log.tmp'])
+const bigFiles = computed(() => {
+  const raw = report.value?.data?.big_files || []
+  const cleaned = raw.filter((f) => !SYS_NOISE_FILES.has(String(f.name || '').toLowerCase()))
+  return (cleaned.length ? cleaned : raw).slice(0, 6)
+})
+const topDirs = computed(() => (space.value?.by_dir || []).slice(0, 6))
+const newFiles = computed(() => (report.value?.data?.new_sample || []).slice(0, 6))
+
+function rowPct(size, list) {
+  const max = Math.max(...(list || []).map((x) => Number(x.size || 0)), 1)
+  return Math.max(4, Math.min(100, Math.round((Number(size || 0) / max) * 100)))
+}
+
+const llmOnline = computed(() => !!status.value?.llm?.chat?.ok)
+const llmNeedsFix = computed(() => !status.value?.llm?.chat?.ok || !status.value?.llm?.embed?.ok)
 </script>
 
 <template>
-  <!-- 单根包装：页面切换过渡动画要求唯一根节点 -->
   <div class="fb-dash-root">
-  <div class="fb-page" v-if="status && !status.error">
+  <div class="fb-page fb-dash-page" v-if="status && !status.error">
     <n-spin :show="loading">
-      <!-- 问候头：紧凑单卡，成熟产品风格（不铺大渐变） -->
-      <div class="fb-hello">
-        <div class="fb-hello-main">
-          <h2 class="fb-hello-title">
-            {{ t('dashboard.hello', { g: greeting }) }}
-            <span class="fb-hello-badge" v-if="status.llm?.mode === 'api'">{{ t('dashboard.badgeApi') }}</span>
-            <span class="fb-hello-badge" v-else>{{ t('dashboard.badgeLocal') }}</span>
-          </h2>
-          <div class="fb-hello-sub">
+      <!-- 1. 画布级轻量页头（去卡片化，拉开呼吸感） -->
+      <header class="fb-dash-header">
+        <div class="fb-dash-header-left">
+          <div class="fb-dash-title-row">
+            <h1 class="fb-dash-title">{{ t('dashboard.hello', { g: greeting }) }}</h1>
+            <span class="fb-dash-pill" :class="{ 'is-api': status.llm?.mode === 'api' }">
+              {{ status.llm?.mode === 'api' ? t('dashboard.badgeApi') : t('dashboard.badgeLocal') }}
+            </span>
+          </div>
+          <p class="fb-dash-sub">
             {{ dateStr }} ·
-            {{ status.llm?.mode === 'api'
-              ? t('dashboard.subApi')
-              : t('dashboard.subLocal') }}
+            {{ status.llm?.mode === 'api' ? t('dashboard.subApi') : t('dashboard.subLocal') }}
+          </p>
+        </div>
+        <div class="fb-dash-actions">
+          <n-button size="small" secondary round @click="goto('files')">
+            {{ t('dashboard.openSearch') }}
+          </n-button>
+          <n-button size="small" quaternary round @click="goto('knowledge')">
+            {{ t('nav.knowledge') }}
+          </n-button>
+        </div>
+      </header>
+
+      <!-- 2. 四列等高 KPI 指标条（单一口径，不重复不打架） -->
+      <section class="fb-kpi-grid">
+        <div class="fb-kpi-card is-clickable" @click="goto('files')">
+          <div class="fb-kpi-head">
+            <span class="fb-kpi-label">{{ t('dashboard.statFiles') }}</span>
+            <n-icon :component="FolderOpenOutline" size="16" class="fb-kpi-ico" />
+          </div>
+          <div class="fb-kpi-val">{{ fmtNum(libStats?.files) }}</div>
+          <div class="fb-kpi-sub">
+            {{ t('dashboard.libSub', { size: fmtSize(libStats?.total_size), n: status.watching ?? 0 }) }}
           </div>
         </div>
-        <div class="fb-hello-stats">
-          <div class="fb-hello-stat">
-            <b>{{ fmtCount(libStats?.files) }}</b><span>{{ t('dashboard.statFiles') }}</span>
+
+        <div class="fb-kpi-card is-clickable" @click="goto('settings', 'models')">
+          <div class="fb-kpi-head">
+            <span class="fb-kpi-label">{{ t('dashboard.statModel') }}</span>
+            <span class="fb-status-dot" :class="llmOnline ? 'is-on' : 'is-off'"></span>
           </div>
-          <div class="fb-hello-stat">
-            <b>{{ report?.data?.new_count ?? '—' }}</b><span>{{ t('dashboard.statNew') }}</span>
+          <div class="fb-kpi-val" :class="llmOnline ? 'is-accent' : 'is-dim'">
+            {{ llmOnline ? t('dashboard.online') : t('dashboard.offline') }}
           </div>
-          <div class="fb-hello-stat">
-            <b>{{ fmtCount(status.kb?.chunks ?? 0) }}</b><span>{{ t('dashboard.statChunks') }}</span>
-          </div>
-          <div class="fb-hello-stat">
-            <b :class="status.llm?.chat?.ok ? 'fb-hello-online' : 'fb-hello-offline'">
-              {{ status.llm?.chat?.ok ? t('dashboard.online') : t('dashboard.offline') }}
-            </b><span>{{ t('dashboard.statModel') }}</span>
+          <div class="fb-kpi-sub fb-ellipsis">
+            {{ statusText(status.llm?.chat, t('dashboard.unknown')) }}
           </div>
         </div>
-      </div>
 
-      <n-grid :cols="2" :x-gap="16" :y-gap="16" style="margin-top:16px">
-        <!-- 模型接入状态（本地 Ollama / 云端 API 自适应） -->
-        <n-gi>
-          <n-card class="fb-hoverable" size="medium">
-            <template #header>
-              {{ t('dashboard.llmTitle') }}
-              <n-tag size="small" round style="margin-left:8px"
-                :type="status.llm?.mode === 'api' ? 'info' : 'success'">
-                {{ status.llm?.mode === 'api' ? t('dashboard.llmCloud') : t('dashboard.llmLocal') }}
-              </n-tag>
+        <div class="fb-kpi-card is-clickable" @click="goto('knowledge')">
+          <div class="fb-kpi-head">
+            <span class="fb-kpi-label">{{ t('dashboard.statChunks') }}</span>
+            <n-icon :component="BookOutline" size="16" class="fb-kpi-ico" />
+          </div>
+          <div class="fb-kpi-val">{{ fmtNum(status.kb?.chunks ?? 0) }}</div>
+          <div class="fb-kpi-sub">{{ t('nav.knowledge') }}</div>
+        </div>
+
+        <div class="fb-kpi-card">
+          <div class="fb-kpi-head">
+            <span class="fb-kpi-label">{{ t('dashboard.statNew') }}</span>
+            <n-icon :component="TimeOutline" size="16" class="fb-kpi-ico" />
+          </div>
+          <div class="fb-kpi-val">{{ fmtNum(report?.data?.new_count ?? 0) }}</div>
+          <div class="fb-kpi-sub">
+            +{{ fmtSize(report?.data?.new_size ?? 0) }}
+            <template v-if="report?.week_start"> · {{ report.week_start }}</template>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. 核心视觉卡：存储空间多段堆叠分布（拉升到首屏） -->
+      <section class="fb-panel fb-space-panel">
+        <div class="fb-panel-head">
+          <div class="fb-panel-title-wrap">
+            <h2 class="fb-panel-title">{{ t('dashboard.spaceTitle') }}</h2>
+            <span class="fb-panel-hint">{{ t('dashboard.byCategory') }}</span>
+          </div>
+          <span v-if="space && space.total" class="fb-space-total">
+            {{ fmtSize(space.total) }}
+          </span>
+        </div>
+
+        <n-spin v-if="loadingSpace" :show="true" size="small">
+          <div style="height:56px"></div>
+        </n-spin>
+        <div v-else-if="!spaceSegments.length" class="fb-empty-hint">
+          {{ t('dashboard.spacePending') }}
+        </div>
+        <template v-else>
+          <div class="fb-stacked-bar">
+            <div v-for="seg in spaceSegments" :key="seg.category"
+              class="fb-stacked-seg"
+              :style="{ width: Math.max(seg.pct, 0.8) + '%', background: seg.color }"
+              :title="`${seg.label}: ${fmtSize(seg.size)} (${seg.pctText})`">
+            </div>
+          </div>
+          <div class="fb-space-legend">
+            <div v-for="seg in spaceSegments" :key="seg.category" class="fb-legend-item">
+              <span class="fb-legend-dot" :style="{ background: seg.color }"></span>
+              <span class="fb-legend-name">{{ seg.label }}</span>
+              <span class="fb-legend-val">{{ fmtSize(seg.size) }}</span>
+              <span class="fb-legend-pct">{{ seg.pctText }}</span>
+            </div>
+          </div>
+        </template>
+      </section>
+
+      <!-- 4. 双列等高 Bento 区：左热点排行 / 右模型接入与周报 -->
+      <section class="fb-bento-2">
+        <!-- 左卡：目录 / 大文件 / 本周新增 -->
+        <div class="fb-panel fb-bento-card">
+          <div class="fb-panel-head">
+            <h2 class="fb-panel-title">{{ t('dashboard.weekTitle') }}</h2>
+            <div class="fb-seg-tabs">
+              <button type="button" class="fb-seg-btn" :class="{ 'is-active': rankTab === 'dirs' }"
+                @click="rankTab = 'dirs'">{{ t('dashboard.topDirs') }}</button>
+              <button type="button" class="fb-seg-btn" :class="{ 'is-active': rankTab === 'big' }"
+                @click="rankTab = 'big'">{{ t('dashboard.topSize') }}</button>
+              <button type="button" class="fb-seg-btn" :class="{ 'is-active': rankTab === 'new' }"
+                @click="rankTab = 'new'">{{ t('dashboard.newList') }}</button>
+            </div>
+          </div>
+
+          <div class="fb-rank-body">
+            <template v-if="rankTab === 'dirs'">
+              <div v-if="!topDirs.length" class="fb-empty-hint">{{ t('dashboard.spacePending') }}</div>
+              <div v-for="d in topDirs" :key="d.dir" class="fb-rank-row" @click="api('open_path', d.dir)">
+                <div class="fb-rank-fill" :style="{ width: rowPct(d.size, topDirs) + '%' }"></div>
+                <span class="fb-rank-name" :title="d.dir">{{ d.dir }}</span>
+                <span class="fb-rank-meta">{{ fmtSize(d.size) }}</span>
+                <n-icon :component="ChevronForwardOutline" size="13" class="fb-rank-arrow" />
+              </div>
             </template>
-            <n-space vertical size="large">
-              <n-space>
-                <n-tag :type="status.llm?.chat?.ok ? 'success' : 'error'" round size="small">
-                  {{ t('dashboard.chat', { v: statusText(status.llm?.chat, t('dashboard.unknown')) }) }}
-                </n-tag>
-                <n-tag :type="status.llm?.embed?.ok ? 'success' : 'warning'" round size="small">
-                  {{ t('dashboard.embed', { v: statusText(status.llm?.embed, t('dashboard.notSet')) }) }}
-                </n-tag>
-              </n-space>
-              <n-text depth="3" class="mono" style="font-size:12px">
-                {{ status.llm?.mode === 'api' ? (status.llm.api_base || t('dashboard.noBase')) : (status.ollama?.host || '') }}
-              </n-text>
-              <n-space>
-                <n-button v-if="!status.llm?.chat?.ok || !status.llm?.embed?.ok"
-                  type="primary" size="small" round @click="goto('settings')">
-                  {{ t('dashboard.goFix') }}
-                </n-button>
-                <n-button v-else size="small" quaternary type="primary" round
-                  @click="goto('settings')">
-                  {{ t('dashboard.switchMode') }}
-                </n-button>
-              </n-space>
-            </n-space>
-          </n-card>
-        </n-gi>
 
-        <!-- 文件库 -->
-        <n-gi>
-          <n-card class="fb-hoverable" :title="t('dashboard.libTitle')" size="medium">
-            <n-space vertical size="large">
-              <n-space size="large">
-                <div class="fb-stat-ico">
-                  <n-icon :component="FolderOpenOutline" size="19" style="color:var(--fb-accent)" />
-                </div>
-                <n-space vertical :size="2">
-                  <n-text strong style="font-size:17px">{{ t('dashboard.libFiles', { n: libStats?.files ?? 0 }) }}</n-text>
-                  <n-text depth="3" style="font-size:12.5px">
-                    {{ t('dashboard.libSub', { size: fmtSize(libStats?.total_size), n: status.watching }) }}
-                  </n-text>
-                </n-space>
-              </n-space>
-              <n-space :wrap="true">
-                <n-tag v-for="c in (libStats?.categories || []).slice(0, 7)" :key="c.category"
-                  size="small" round :bordered="false">
-                  {{ catLabel(c.category) }} {{ c.n }}
-                </n-tag>
-              </n-space>
-              <n-button size="small" quaternary type="primary" @click="goto('files')">
-                {{ t('dashboard.openSearch') }}
-              </n-button>
-            </n-space>
-          </n-card>
-        </n-gi>
-
-        <!-- 周报 -->
-        <n-gi :span="2">
-          <n-card class="fb-hoverable" :title="t('dashboard.weekTitle')" size="medium">
-            <template #header-extra>
-              <n-space size="small" align="center">
-                <n-text v-if="report && report.data" depth="3" style="font-size:12px">{{ t('dashboard.weekStart', { d: report.week_start }) }}</n-text>
-                <n-button v-if="report && report.data" size="tiny" type="primary" ghost :loading="savingReport" @click="saveReport">
-                  {{ t('dashboard.saveHtml') }}
-                </n-button>
-              </n-space>
+            <template v-else-if="rankTab === 'big'">
+              <div v-if="!bigFiles.length" class="fb-empty-hint">{{ t('dashboard.weekPending') }}</div>
+              <div v-for="f in bigFiles" :key="f.path" class="fb-rank-row" @click="api('open_path', f.path)">
+                <div class="fb-rank-fill" :style="{ width: rowPct(f.size, bigFiles) + '%' }"></div>
+                <span class="fb-legend-dot" :style="{ background: catColor(f.category) }"></span>
+                <span class="fb-rank-name" :title="f.path">{{ f.name }}</span>
+                <span class="fb-rank-meta">{{ catLabel(f.category) }} · {{ fmtSize(f.size) }}</span>
+                <n-icon :component="ChevronForwardOutline" size="13" class="fb-rank-arrow" />
+              </div>
             </template>
-            <n-spin v-if="loadingReport" :show="true" size="small">
-              <div style="height:64px"></div>
-            </n-spin>
-            <n-text v-else-if="!report || !report.data" depth="3">{{ t('dashboard.weekPending') }}</n-text>
+
             <template v-else>
-            <n-grid :cols="4" :x-gap="12">
-              <n-gi><n-statistic :label="t('dashboard.newCount')" :value="report.data.new_count" /></n-gi>
-              <n-gi><n-statistic :label="t('dashboard.newSize')" :value="fmtSize(report.data.new_size)" /></n-gi>
-              <n-gi><n-statistic :label="t('dashboard.totalFiles')" :value="report.data.total_files" /></n-gi>
-              <n-gi><n-statistic :label="t('dashboard.totalSize')" :value="fmtSize(report.data.total_size)" /></n-gi>
-            </n-grid>
-            <n-space v-if="report.data.by_category && Object.keys(report.data.by_category).length"
-              style="margin-top:14px">
-              <n-tag v-for="(v, cat) in report.data.by_category" :key="cat" size="small" round>
-                {{ catLabel(cat) }} +{{ v.n }}（{{ fmtSize(v.size) }}）
-              </n-tag>
-            </n-space>
-
-            <template v-if="report.data.new_sample && report.data.new_sample.length">
-              <div class="fb-sub-title">{{ t('dashboard.newList') }}</div>
-              <n-list :show-divider="false">
-                <n-list-item v-for="f in report.data.new_sample.slice(0, 5)" :key="f.path"
-                  style="padding:5px 0;cursor:pointer" @click="api('open_path', f.path)">
-                  <n-space justify="space-between">
-                    <n-text style="font-size:13px">{{ f.name }}</n-text>
-                    <n-text depth="3" style="font-size:12px">{{ catLabel(f.category) }} · {{ fmtSize(f.size) }}</n-text>
-                  </n-space>
-                </n-list-item>
-              </n-list>
-            </template>
-
-            <template v-if="report.data.big_files && report.data.big_files.length">
-              <hr class="fb-sub-divider" />
-              <div class="fb-sub-title">{{ t('dashboard.topSize') }}</div>
-              <n-list :show-divider="false">
-                <n-list-item v-for="f in report.data.big_files.slice(0, 3)" :key="f.path"
-                  style="padding:5px 0;cursor:pointer" @click="api('open_path', f.path)">
-                  <n-space justify="space-between">
-                    <n-text style="font-size:13px">{{ f.name }}</n-text>
-                    <n-text depth="3" style="font-size:12px">{{ catLabel(f.category) }} · {{ fmtSize(f.size) }}</n-text>
-                  </n-space>
-                </n-list-item>
-              </n-list>
-            </template>
-            </template>
-          </n-card>
-        </n-gi>
-
-        <!-- 空间占用 -->
-        <n-gi :span="2">
-          <n-card class="fb-hoverable" :title="t('dashboard.spaceTitle')" size="medium">
-            <template #header-extra>
-              <n-text v-if="space && space.total" depth="3" style="font-size:12px">{{ t('dashboard.spaceTotal', { size: fmtSize(space.total) }) }}</n-text>
-            </template>
-            <n-spin v-if="loadingSpace" :show="true" size="small">
-              <div style="height:64px"></div>
-            </n-spin>
-            <n-text v-else-if="!space" depth="3">{{ t('dashboard.spacePending') }}</n-text>
-            <n-space v-else vertical size="large">
-              <div v-if="space.by_category && space.by_category.length">
-                <div class="fb-sub-title">{{ t('dashboard.byCategory') }}</div>
-                <div v-for="c in space.by_category" :key="c.category" class="fb-space-row">
-                  <span class="fb-space-label">{{ catLabel(c.category) }}</span>
-                  <div class="fb-space-bar">
-                    <div class="fb-space-fill" :style="{ width: pct(c.size) + '%' }"></div>
-                  </div>
-                  <span class="fb-space-size">{{ fmtSize(c.size) }}</span>
-                </div>
+              <div v-if="!newFiles.length" class="fb-empty-hint">{{ t('dashboard.newCount') }}: 0</div>
+              <div v-for="f in newFiles" :key="f.path" class="fb-rank-row" @click="api('open_path', f.path)">
+                <div class="fb-rank-fill" :style="{ width: rowPct(f.size, newFiles) + '%' }"></div>
+                <span class="fb-legend-dot" :style="{ background: catColor(f.category) }"></span>
+                <span class="fb-rank-name" :title="f.path">{{ f.name }}</span>
+                <span class="fb-rank-meta">{{ catLabel(f.category) }} · {{ fmtSize(f.size) }}</span>
+                <n-icon :component="ChevronForwardOutline" size="13" class="fb-rank-arrow" />
               </div>
-              <div v-if="space.by_dir && space.by_dir.length">
-                <div class="fb-sub-title">{{ t('dashboard.topDirs') }}</div>
-                <n-list :show-divider="false">
-                  <n-list-item v-for="d in space.by_dir.slice(0, 8)" :key="d.dir"
-                    style="padding:4px 0;cursor:pointer" @click="api('open_path', d.dir)">
-                    <n-space justify="space-between">
-                      <n-text style="font-size:13px" ellipsis>{{ d.dir }}</n-text>
-                      <n-text depth="3" style="font-size:12px">{{ fmtSize(d.size) }}</n-text>
-                    </n-space>
-                  </n-list-item>
-                </n-list>
-              </div>
-            </n-space>
-          </n-card>
-        </n-gi>
-      </n-grid>
+            </template>
+          </div>
+        </div>
+
+        <!-- 右卡：模型接入与周报工具（干净键值表 + 贴底操作栏） -->
+        <div class="fb-panel fb-bento-card">
+          <div class="fb-panel-head">
+            <div class="fb-panel-title-wrap">
+              <n-icon :component="SparklesOutline" size="15" class="fb-kpi-ico" />
+              <h2 class="fb-panel-title">{{ t('dashboard.llmTitle') }}</h2>
+            </div>
+            <span class="fb-dash-pill" :class="{ 'is-api': status.llm?.mode === 'api' }">
+              {{ status.llm?.mode === 'api' ? t('dashboard.llmCloud') : t('dashboard.llmLocal') }}
+            </span>
+          </div>
+
+          <div class="fb-kv-list">
+            <div class="fb-kv-row">
+              <span class="fb-kv-k">{{ t('dashboard.chat', { v: '' }).replace(/[：:]\s*$/, '') }}</span>
+              <span class="fb-kv-v">
+                <span class="fb-status-dot" :class="status.llm?.chat?.ok ? 'is-on' : 'is-err'"></span>
+                <span class="fb-ellipsis">{{ statusText(status.llm?.chat, t('dashboard.unknown')) }}</span>
+              </span>
+            </div>
+            <div class="fb-kv-row">
+              <span class="fb-kv-k">{{ t('dashboard.embed', { v: '' }).replace(/[：:]\s*$/, '') }}</span>
+              <span class="fb-kv-v">
+                <span class="fb-status-dot" :class="status.llm?.embed?.ok ? 'is-on' : 'is-warn'"></span>
+                <span class="fb-ellipsis">{{ statusText(status.llm?.embed, t('dashboard.notSet')) }}</span>
+              </span>
+            </div>
+            <div class="fb-kv-row">
+              <span class="fb-kv-k">Endpoint</span>
+              <span class="fb-kv-v mono fb-kv-dim fb-ellipsis">
+                {{ status.llm?.mode === 'api' ? (status.llm.api_base || t('dashboard.noBase')) : (status.ollama?.host || '') }}
+              </span>
+            </div>
+            <div v-if="report?.week_start" class="fb-kv-row">
+              <span class="fb-kv-k">{{ t('dashboard.weekTitle') }}</span>
+              <span class="fb-kv-v fb-kv-dim">{{ t('dashboard.weekStart', { d: report.week_start }) }}</span>
+            </div>
+          </div>
+
+          <div class="fb-bento-foot">
+            <n-button v-if="llmNeedsFix" type="primary" size="small" round @click="goto('settings', 'models')">
+              <template #icon><n-icon :component="SettingsOutline" /></template>
+              {{ t('dashboard.goFix') }}
+            </n-button>
+            <n-button v-else size="small" secondary round @click="goto('settings', 'models')">
+              <template #icon><n-icon :component="SettingsOutline" /></template>
+              {{ t('dashboard.switchMode') }}
+            </n-button>
+            <n-button v-if="report && report.data" size="small" quaternary round :loading="savingReport" @click="saveReport">
+              <template #icon><n-icon :component="DownloadOutline" /></template>
+              {{ t('dashboard.saveHtml') }}
+            </n-button>
+          </div>
+        </div>
+      </section>
 
       <div class="fb-footnote">
         {{ t('dashboard.audit', { n: status.kb?.operations ?? 0 }) }}
