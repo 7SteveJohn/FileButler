@@ -273,8 +273,11 @@ def test_owner_only_security_descriptor() -> None:
               f"applied={server.security_applied} note={server.security_note}")
         with NamedPipeClient(pipe_name) as client:
             kernel_dacl = _query_handle_dacl_sddl(client.conn._handle)
+            # 在 Windows 内置 Administrator 账号（RID -500，如 GitHub Actions runneradmin）下，
+            # ConvertSecurityDescriptorToStringSecurityDescriptorW 会将该 SID 缩写为 SDDL 别名 LA。
+            owner_in_dacl = (sid in kernel_dacl) or (sid.endswith("-500") and ";LA)" in kernel_dacl)
             check("内核 Named Pipe 句柄 DACL 含当前用户 SID 且不含 Everyone(WD)",
-                  bool(kernel_dacl) and (sid in kernel_dacl) and ";WD)" not in kernel_dacl,
+                  bool(kernel_dacl) and kernel_dacl.startswith("D:P") and owner_in_dacl and ";WD)" not in kernel_dacl,
                   kernel_dacl)
     dispatcher.shutdown()
 

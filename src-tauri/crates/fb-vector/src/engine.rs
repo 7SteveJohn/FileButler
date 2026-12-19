@@ -10,7 +10,7 @@
 
 use std::cmp::Ordering;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
@@ -111,12 +111,58 @@ pub struct SearchHit {
     pub distance: f32,
 }
 
+/// USearch 并发线程槽上限（受 `available_threads_` 容量约束；超出将触发 C++ abort）。
+fn default_thread_slots() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16)
+}
+
+/// 轻量并发槽位门控，确保同一 `VectorIndex` 上同时进入 USearch 的线程数绝不超过已预留槽位数。
+struct ThreadGate {
+    available: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl ThreadGate {
+    fn new(slots: usize) -> Self {
+        Self {
+            available: Mutex::new(slots.max(1)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> ThreadPermit<'_> {
+        let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            avail = self.cvar.wait(avail).unwrap_or_else(|e| e.into_inner());
+        }
+        *avail -= 1;
+        ThreadPermit { gate: self }
+    }
+}
+
+struct ThreadPermit<'a> {
+    gate: &'a ThreadGate,
+}
+
+impl Drop for ThreadPermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.gate.available.lock().unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.gate.cvar.notify_one();
+    }
+}
+
 /// USearch SIMD 向量索引封装。
 pub struct VectorIndex {
     inner: Index,
     dimensions: usize,
     exact_threshold: usize,
     read_only: bool,
+    thread_slots: usize,
+    thread_gate: ThreadGate,
     write_lock: Mutex<()>,
 }
 
@@ -153,14 +199,17 @@ impl VectorIndex {
             multi: false,
         };
         let inner = Index::new(&options).map_err(map_cxx_err)?;
-        if config.initial_capacity > 0 {
-            inner.reserve(config.initial_capacity).map_err(map_cxx_err)?;
-        }
+        let thread_slots = default_thread_slots();
+        inner
+            .reserve_capacity_and_threads(config.initial_capacity, thread_slots)
+            .map_err(map_cxx_err)?;
         Ok(Self {
             inner,
             dimensions: config.dimensions,
             exact_threshold: config.exact_threshold,
             read_only: false,
+            thread_slots,
+            thread_gate: ThreadGate::new(thread_slots),
             write_lock: Mutex::new(()),
         })
     }
@@ -193,6 +242,10 @@ impl VectorIndex {
             multi: false,
         };
         let inner = Index::new(&placeholder).map_err(map_cxx_err)?;
+        let thread_slots = default_thread_slots();
+        inner
+            .reserve_capacity_and_threads(0, thread_slots)
+            .map_err(map_cxx_err)?;
         inner.view(path_str).map_err(map_cxx_err)?;
         let dimensions = inner.dimensions();
         if dimensions == 0 {
@@ -203,6 +256,8 @@ impl VectorIndex {
             dimensions,
             exact_threshold,
             read_only: true,
+            thread_slots,
+            thread_gate: ThreadGate::new(thread_slots),
             write_lock: Mutex::new(()),
         })
     }
@@ -235,6 +290,10 @@ impl VectorIndex {
             multi: false,
         };
         let inner = Index::new(&placeholder).map_err(map_cxx_err)?;
+        let thread_slots = default_thread_slots();
+        inner
+            .reserve_capacity_and_threads(0, thread_slots)
+            .map_err(map_cxx_err)?;
         inner.load(path_str).map_err(map_cxx_err)?;
         let dimensions = inner.dimensions();
         if dimensions == 0 {
@@ -245,6 +304,8 @@ impl VectorIndex {
             dimensions,
             exact_threshold,
             read_only: false,
+            thread_slots,
+            thread_gate: ThreadGate::new(thread_slots),
             write_lock: Mutex::new(()),
         })
     }
@@ -254,7 +315,9 @@ impl VectorIndex {
         self.ensure_writable()?;
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         if capacity > self.inner.capacity() {
-            self.inner.reserve(capacity).map_err(map_cxx_err)?;
+            self.inner
+                .reserve_capacity_and_threads(capacity, self.thread_slots)
+                .map_err(map_cxx_err)?;
         }
         Ok(())
     }
@@ -407,6 +470,7 @@ impl VectorIndex {
         let Some((norm_query, effective_k)) = self.prepare_query(query, k)? else {
             return Ok(Vec::new());
         };
+        let _permit = self.thread_gate.acquire();
         let matches = self
             .inner
             .exact_search(&norm_query, effective_k)
@@ -419,6 +483,7 @@ impl VectorIndex {
         let Some((norm_query, effective_k)) = self.prepare_query(query, k)? else {
             return Ok(Vec::new());
         };
+        let _permit = self.thread_gate.acquire();
         let matches = self
             .inner
             .search(&norm_query, effective_k)
@@ -439,6 +504,7 @@ impl VectorIndex {
         let Some((norm_query, effective_k)) = self.prepare_query(query, k)? else {
             return Ok(Vec::new());
         };
+        let _permit = self.thread_gate.acquire();
         let matches = self
             .inner
             .filtered_search(&norm_query, effective_k, predicate)
@@ -487,7 +553,9 @@ impl VectorIndex {
         while next < needed {
             next = next.saturating_mul(2);
         }
-        self.inner.reserve(next).map_err(map_cxx_err)
+        self.inner
+            .reserve_capacity_and_threads(next, self.thread_slots)
+            .map_err(map_cxx_err)
     }
 
     fn prepare_query(&self, query: &[f32], k: usize) -> VectorResult<Option<(Vec<f32>, usize)>> {
