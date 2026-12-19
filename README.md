@@ -46,7 +46,7 @@ Search, preview, organizing and deduplication **do not depend on AI** — they k
 - **Optional NTFS fast-index service**: both the installer wizard and first-run onboarding let you choose between **Detailed Index** and **NTFS Fast Index**, with one-click UAC start/stop control for the read-only `FileButlerUsnSvc` service in Settings.
 - **Natural-language file search (zero-model)**: parses dates, sizes, file types and conversational phrasing locally in milliseconds and pushes filters across filename, body text, knowledge base and image results. Live filter chips appear under the search bar, with optional AI-assisted parsing for complex queries.
 - **Local multimodal & knowledge-base upgrades**: automatic Ollama detection and startup, hybrid LM Studio / OpenAI-compatible cloud setup, built-in lightweight image search (Chinese-CLIP ONNX), unified ONNX model directory management with lossless migration, and automatic filtering of system/hidden noise entries.
-- **Refreshed desktop UI**: Bento-style Dashboard with a segmented storage bar, three refined themes (Morning Paper / Slate Mist / Obsidian Dark), a plain-language 5-section Settings page with a Task Center drawer, 4-scenario organizing, tightened copy, and cleaner Windows native font pairing.
+- **Refreshed desktop UI**: Bento-style Dashboard with a segmented storage bar, three refined themes (Warm Paper / Nordic Slate / Obsidian Dark), a plain-language 5-section Settings page with a Task Center drawer, 4-scenario organizing, tightened copy, and cleaner Windows native font pairing.
 
 ## Quick start
 
@@ -63,9 +63,9 @@ Search, preview, organizing and deduplication **do not depend on AI** — they k
 
 | Capability | Requirement |
 |---|---|
-| Search, preview, batch operations, duplicate detection, organizing with undo, cleanup, disk usage, weekly report, backups, config import/export | Works right after install — no model needed |
-| Q&A, natural-language search, AI classification, AI rename, file summaries | Needs a chat model: local Ollama / LM Studio / any OpenAI-compatible API |
-| Semantic image search, searching text inside images | Enable "Image semantic search" in Settings; uses the vision model when installed, otherwise Windows built-in OCR |
+| Search, natural-language filters, preview, batch operations, duplicate detection, organizing with undo, cleanup, disk usage, weekly report, backups, config import/export | Works right after install — no model needed |
+| Q&A, vector semantic search, AI-assisted query breakdown, AI classification, AI rename, file summaries | Needs a chat model: local Ollama / LM Studio / any OpenAI-compatible API |
+| Semantic image search, searching text inside images | Enable in Settings; supports built-in lightweight image search (Chinese-CLIP ONNX), a vision model, or Windows built-in OCR |
 | Automatic knowledge-base indexing, global hotkey, launch at login, reranking | Off by default — enable in Settings |
 | iPhone HEIC photos | Works right after install: thumbnails, full-size preview, capture date, similar-image detection |
 | Legacy `.doc` | Not parsed or previewed — save it as `.docx` in Word |
@@ -127,29 +127,29 @@ Search, preview, organizing and deduplication **do not depend on AI** — they k
 
 | Page | What it's for |
 |---|---|
-| **Dashboard** | Library size, weekly activity, disk usage ranking |
-| **Files** | Search, preview, stars and tags, batch operations — the daily driver |
-| **Organizer** | Build plans, detect duplicates & similar photos, manage quarantine, run large-file / conflict / empty-folder checks, undo batches |
-| **Knowledge base** | Pick folders, ask questions, search only, review past sessions |
-| **Settings** | Model backends and downloads, watched folders and exclusions, data migration, backups, updates |
+| **Overview** | Bento-style dashboard, segmented color storage bar, weekly activity, model & storage status |
+| **Files** | Natural-language search with filter chips, List / Grid / Timeline views, preview, stars, tags & batch ops |
+| **Organizer** | Four clear scenarios: Folder Sorting, Space Saver (duplicates & similar photos), Clutter Cleanup, Undo & Restore |
+| **Knowledge** | Grounded Q&A, sources, search-only mode, conversation history, citation preview & memory view |
+| **Settings** | Five plain-language sections (General, AI Models, Smart Search, Storage & Backup, Scanning & Rules) + Task Center |
 
 <table>
   <tr>
-    <td><img src="docs/screenshots/01-dashboard-en.png" width="380" alt="Dashboard"></td>
-    <td><img src="docs/screenshots/02-files-en.png" width="380" alt="Files"></td>
+    <td><img src="docs/screenshots/01-dashboard-en.png" width="420" alt="Overview (Bento layout & storage bar)"></td>
+    <td><img src="docs/screenshots/02-files-en.png" width="420" alt="Files list & toolbar"></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/03-organizer-en.png" width="380" alt="Organize plan preview"></td>
-    <td><img src="docs/screenshots/05-knowledge-en.png" width="380" alt="Knowledge base"></td>
+    <td><img src="docs/screenshots/03-organizer-en.png" width="420" alt="Organizer (4 scenarios)"></td>
+    <td><img src="docs/screenshots/05-knowledge-en.png" width="420" alt="Knowledge & Q&A"></td>
   </tr>
 </table>
 
-<p align="center"><img src="docs/screenshots/04-settings-en.png" width="720" alt="Settings"></p>
+<p align="center"><img src="docs/screenshots/04-settings-en.png" width="760" alt="Settings (5 sections & themes)"></p>
 
 ## FAQ
 
 **Do I have to install Ollama?**
-No. Search syntax, preview, duplicate detection, rule-based organizing and the built-in Windows OCR all work without a model. Only Q&A, natural-language search and AI classification need one.
+No. Search syntax, local natural-language filtering, preview, duplicate detection, rule-based organizing, built-in Windows OCR and optional lightweight image search all work without a chat model. Only Q&A, vector semantic search, AI classification and optional AI query breakdown need one.
 
 **Will my files be uploaded?**
 Not by default — with a local model, data never leaves the machine. Only if you configure a cloud API endpoint is **the text of your question** sent to the provider you specified. The files themselves are never uploaded.
@@ -191,7 +191,7 @@ Pull them manually if you prefer: `ollama pull qwen3:8b` / `ollama pull bge-m3`
 
 - Quick-fill presets for DeepSeek, Zhipu GLM, Kimi, Qwen (DashScope), SiliconFlow, OpenRouter, OpenAI and Xiaomi MiMo; any OpenAI-compatible endpoint (vLLM, LM Studio, …) also works
 - Cost-saving split: chat through a cloud model for quality, embeddings stay local with `bge-m3` for free — configured independently
-- Keys are stored only in the local SQLite database, never passed to a third party besides the provider you configured, and never echoed back in the UI
+- Keys are encrypted locally with Windows DPAPI inside `user.db`, never passed to a third party besides the provider you configured, and never echoed back in the UI
 - "Test connection" validates the key and model name before saving
 
 ## Architecture

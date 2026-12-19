@@ -62,9 +62,9 @@ AI 默认跑在你本机的 [Ollama](https://ollama.com) 开源模型上——�
 
 | 能力 | 前提 |
 |---|---|
-| 搜索、预览、批量操作、重复检测、整理与撤销、清理、空间分析、周报、备份、配置导入导出 | 装完即用，不需要任何模型 |
-| 问答、自然语言搜索、AI 分类、AI 重命名、文件摘要 | 需要一个对话模型：本机 Ollama / LM Studio / 任意 OpenAI 兼容 API |
-| 按意思搜图、图片里的文字搜索 | 需在设置页开启「图片语义搜索」；装了视觉模型走模型，没装则用 Windows 内置 OCR |
+| 搜索、大白话自然语言筛选、预览、批量操作、重复检测、整理与撤销、清理、空间分析、周报、备份、配置导入导出 | 装完即用，不需要任何模型 |
+| 问答、向量语义检索、AI 深度拆解、AI 分类、AI 重命名、文件摘要 | 需要一个对话模型：本机 Ollama / LM Studio / 任意 OpenAI 兼容 API |
+| 按意思搜图、图片里的文字搜索 | 需在设置页开启；支持内置轻量搜图（Chinese-CLIP ONNX）、视觉模型或 Windows 内置 OCR |
 | 自动知识库索引、全局热键、开机自启、检索精排 | 默认关闭，需在设置页开启 |
 | iPhone 的 HEIC 照片 | 装完即可：缩略图、大图预览、拍摄时间、相似图检测都支持 |
 | 旧版 `.doc` | 不支持解析与预览，请在 Word 中另存为 `.docx` |
@@ -126,29 +126,29 @@ AI 默认跑在你本机的 [Ollama](https://ollama.com) 开源模型上——�
 
 | 页面 | 干什么 |
 |---|---|
-| **概览** | 库规模、本周动态、空间占用排行 |
-| **文件** | 搜索 + 预览 + 收藏标签 + 批量操作，日常主战场 |
-| **文件整理** | 生成整理计划、重复与相似图检测、待清理区管理、大文件 / 冲突副本 / 空文件夹体检、批次撤销 |
-| **知识库** | 选文件夹建库、问答、仅搜索、历史会话 |
-| **设置** | 模型接入与下载、监控与排除目录、数据迁移、备份、更新 |
+| **概览** | 桌面级 Bento 布局、多段彩色存储条、本周动态、模型接入与空间状态直达 |
+| **文件** | 大白话自然语言搜文件、条件胶囊、三视图（列表/网格/时间线）、预览、收藏标签与批量操作 |
+| **文件整理** | 4 大清晰场景：文件夹归类、空间瘦身（重复与相似图）、杂项清理（冲突副本/空文件夹）、撤销与恢复 |
+| **知识库** | 问答研读、知识源管理、仅搜索、历史会话、引用溯源与识海记忆 |
+| **设置** | 5 个直白分区（通用与外观、AI 模型、智能搜索、存储与备份、扫描与规则）+ 任务中心抽屉 |
 
 <table>
   <tr>
-    <td><img src="docs/screenshots/01-dashboard.png" width="380" alt="概览"></td>
-    <td><img src="docs/screenshots/02-files.png" width="380" alt="文件"></td>
+    <td><img src="docs/screenshots/01-dashboard.png" width="420" alt="概览（Bento 布局与彩色存储条）"></td>
+    <td><img src="docs/screenshots/02-files.png" width="420" alt="文件列表与筛选工具栏"></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/03-organizer.png" width="380" alt="整理计划预览"></td>
-    <td><img src="docs/screenshots/05-knowledge.png" width="380" alt="知识库"></td>
+    <td><img src="docs/screenshots/03-organizer.png" width="420" alt="文件整理（4 大场景）"></td>
+    <td><img src="docs/screenshots/05-knowledge.png" width="420" alt="知识库与问答研读"></td>
   </tr>
 </table>
 
-<p align="center"><img src="docs/screenshots/04-settings.png" width="720" alt="设置"></p>
+<p align="center"><img src="docs/screenshots/04-settings.png" width="760" alt="设置（5 分区与主题切换）"></p>
 
 ## 常见问题
 
 **必须装 Ollama 吗？**
-不必须。搜索语法、预览、重复检测、规则整理、Windows 内置 OCR 都不依赖模型；只有「问答、自然语言搜索、AI 分类」需要。
+不必须。搜索语法、大白话自然语言筛选、预览、重复检测、规则整理、Windows 内置 OCR 与可选内置轻量搜图都不依赖对话模型；只有「问答、向量语义检索、AI 分类与可选 AI 深度拆解」需要。
 
 **会把我的文件传上网吗？**
 默认不会——走本机模型时数据不离开电脑。只有你自己在设置里填了云端 API 地址，才会把**你问的那段文字**发给你指定的服务商；文件本身始终不上传。
@@ -195,7 +195,7 @@ LM Studio 的 embedding 模型，全程不装 Ollama。
 
 - 内置常用服务商快捷填入：DeepSeek、智谱 GLM、Kimi、通义千问、硅基流动、OpenRouter、OpenAI、小米 MiMo，也支持任何 OpenAI 兼容端点（vLLM / LM Studio 等）
 - 省钱混搭：对话走云端（质量好），向量化留在本地 `bge-m3`（完全免费）——两者可独立配置
-- 密钥仅保存在本机 SQLite，除所填服务商外不经过任何第三方；界面上不回显
+- 密钥经 Windows DPAPI 本机加密保存在 `user.db`，除所填服务商外不经过任何第三方；界面上不回显
 - 保存前可「测试连接」验证密钥与模型名
 
 ## 技术实现

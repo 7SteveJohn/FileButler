@@ -113,16 +113,18 @@ function goto(k, tab = '') {
   window.dispatchEvent(new CustomEvent('fb-goto', { detail }))
 }
 
-// 类别专属克制桌面色板
+// 类别专属克制桌面色板（兼容后端中文分类原值与英文键）
 const CAT_COLORS = {
-  image: '#4f8ff7',
-  video: '#8b6cf6',
-  doc: '#2ea078',
-  code: '#e59a38',
-  data: '#38a3b8',
-  archive: '#d96b78',
-  audio: '#6c8c9e',
-  other: '#9aa5b1',
+  图片: '#4f8ff7', image: '#4f8ff7',
+  视频: '#8b6cf6', video: '#8b6cf6',
+  文档: '#2ea078', doc: '#2ea078',
+  代码: '#e59a38', code: '#e59a38',
+  数据: '#38a3b8', data: '#38a3b8',
+  压缩包: '#d96b78', archive: '#d96b78',
+  音频: '#6c8c9e', audio: '#6c8c9e',
+  安装包: '#4f6d9a', installer: '#4f6d9a',
+  字体: '#8e7cc3', font: '#8e7cc3',
+  其他: '#9aa5b1', other: '#9aa5b1',
 }
 function catColor(cat) {
   return CAT_COLORS[cat] || '#9aa5b1'

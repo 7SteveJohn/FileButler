@@ -1,0 +1,5 @@
+# 优化 GitHub Linguist 语言统计：排除测试套件、构建/发版脚本与文档契约对运行时代码占比的干扰
+tests/** linguist-vendored
+scripts/** linguist-documentation
+docs/** linguist-documentation
+contracts/** linguist-documentation
